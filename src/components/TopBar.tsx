@@ -53,7 +53,7 @@ export function TopBar({
           onClick={() => onNavigate('interview')}
           className="font-display text-xl font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0 hover:text-sky-700 transition-colors cursor-pointer"
         >
-          BerufPilot
+          BrufBuddy
         </button>
 
         <nav

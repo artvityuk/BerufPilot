@@ -1,5 +1,5 @@
 {
-  "name": "BerufPilot",
+  "name": "BrufBuddy",
   "description": "Live voice German job interview and everyday situation simulator built to help expats succeed with native German speakers.",
   "requestFramePermissions": ["microphone"],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]

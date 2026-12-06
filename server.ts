@@ -69,13 +69,13 @@ const PLAN_PACKAGES: Record<
   relocation: {
     seconds: 3600, // 60 minutes
     amountCents: 1499, // $14.99
-    name: 'BerufPilot Relocation Pass (60 Min.)',
+    name: 'BrufBuddy Relocation Pass (60 Min.)',
     priceEnv: STRIPE_PRICE_RELOCATION,
   },
   career_pro: {
     seconds: 9000, // 150 minutes
     amountCents: 2499, // $24.99
-    name: 'BerufPilot Career Pro (150 Min.)',
+    name: 'BrufBuddy Career Pro (150 Min.)',
     priceEnv: STRIPE_PRICE_CAREER_PRO,
   },
 };
@@ -2536,7 +2536,7 @@ async function startServer() {
 
   const port = Number(process.env.PORT) || 3000;
   server.listen(port, '0.0.0.0', () => {
-    console.log(`BerufPilot server running on http://0.0.0.0:${port}`);
+    console.log(`BrufBuddy server running on http://0.0.0.0:${port}`);
   });
 }
 

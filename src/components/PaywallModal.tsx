@@ -109,7 +109,7 @@ export function PaywallModal({
           <div>
             <div className="flex items-center gap-2 text-xs font-medium text-sky-700">
               <Lock className="h-3.5 w-3.5" />
-              <span>BerufPilot Pass</span>
+              <span>BrufBuddy Pass</span>
               <span aria-hidden="true">·</span>
               <span className="inline-flex items-center gap-1 font-mono tabular-nums text-slate-600">
                 <Clock className="h-3 w-3" />
