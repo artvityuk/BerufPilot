@@ -1,0 +1,1485 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  ArrowLeft,
+  Captions,
+  CheckCircle2,
+  ClipboardCheck,
+  FileText,
+  Keyboard,
+  Loader2,
+  MapPin,
+  Mic,
+  MicOff,
+  PhoneOff,
+  Play,
+  RefreshCw,
+  RotateCcw,
+  Square,
+  User,
+  Video,
+  Volume2,
+  VolumeX,
+  X,
+} from 'lucide-react';
+import type {
+  CefrLevel,
+  ChatTurn,
+  SavedSession,
+  Scenario,
+  SessionEvaluation,
+  TeleprompterHints,
+} from '../types.ts';
+import {
+  createInPersonVoiceOutputNode,
+  getAmbienceKind,
+  startRoomAmbience,
+} from '../utils/ambientAudio.ts';
+import type { RoomAmbienceHandle } from '../utils/ambientAudio.ts';
+import { playGermanTts, stopActiveAudio } from '../utils/audio.ts';
+import {
+  computeRms,
+  decodePcm24Base64ToFloat32,
+  encodeFloat32ChunksToWavBlobUrl,
+  float32ToResampledInt16Base64,
+  resampleFloat32,
+} from '../utils/pcmAudio.ts';
+
+interface LiveVoiceStageProps {
+  scenario: Scenario;
+  level: CefrLevel;
+  onChangeLevel: (level: CefrLevel) => void;
+  onSaveSession: (session: SavedSession) => void;
+  onSwitchToTextMode: () => void;
+  onBack: () => void;
+}
+
+type SessionState = 'idle' | 'connecting' | 'live' | 'ended' | 'error';
+
+function formatTimer(seconds: number): string {
+  const m = Math.floor(seconds / 60)
+    .toString()
+    .padStart(2, '0');
+  const s = (seconds % 60).toString().padStart(2, '0');
+  return `${m}:${s}`;
+}
+
+function buildSeedHints(scenario: Scenario): TeleprompterHints {
+  return {
+    starterPhrases: scenario.starterPhrases.slice(0, 3),
+    keyVocabulary: [],
+  };
+}
+
+export function LiveVoiceStage({
+  scenario,
+  level,
+  onChangeLevel,
+  onSaveSession,
+  onSwitchToTextMode,
+  onBack,
+}: LiveVoiceStageProps) {
+  const isInPersonScene =
+    scenario.category === 'Alltag & Reisen' || scenario.category === 'Behörden & Alltag';
+
+  const [sessionId] = useState(() => `live-${Date.now()}`);
+  const [sessionState, setSessionState] = useState<SessionState>('idle');
+  const [isMuted, setIsMuted] = useState(false);
+  const [roomAudioEnabled, setRoomAudioEnabled] = useState(true);
+  const [isPartnerSpeaking, setIsPartnerSpeaking] = useState(false);
+  const [micLevel, setMicLevel] = useState(0);
+  const [callSeconds, setCallSeconds] = useState(0);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+
+  // Toggleable captions (OFF by default for listening realism) & discreet notes drawer
+  const [showCaptions, setShowCaptions] = useState(false);
+  const [liveCaptionText, setLiveCaptionText] = useState('');
+  const [showNotesDrawer, setShowNotesDrawer] = useState(false);
+  const [repeatNotice, setRepeatNotice] = useState(false);
+  const [teleprompterHints, setTeleprompterHints] = useState<TeleprompterHints>(() =>
+    buildSeedHints(scenario)
+  );
+  const [isRefreshingHints, setIsRefreshingHints] = useState(false);
+
+  // Post-call HR Debrief state
+  const [isEvaluating, setIsEvaluating] = useState(false);
+  const [evaluation, setEvaluation] = useState<SessionEvaluation | null>(null);
+  const [recordedTurns, setRecordedTurns] = useState<ChatTurn[]>([]);
+  const [playingReplayKey, setPlayingReplayKey] = useState<string | null>(null);
+  const [loadingTtsKey, setLoadingTtsKey] = useState<string | null>(null);
+
+  const wsRef = useRef<WebSocket | null>(null);
+  const inputAudioCtxRef = useRef<AudioContext | null>(null);
+  const outputAudioCtxRef = useRef<AudioContext | null>(null);
+  const voiceAnalyserRef = useRef<AnalyserNode | null>(null);
+  const voiceOutputNodeRef = useRef<{ input: AudioNode; cleanup: () => void } | null>(null);
+  const ambienceRef = useRef<RoomAmbienceHandle | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const processorRef = useRef<ScriptProcessorNode | null>(null);
+  const sourceNodeRef = useRef<MediaStreamAudioSourceNode | null>(null);
+  const nextStartTimeRef = useRef<number>(0);
+  const activeSourcesRef = useRef<Set<AudioBufferSourceNode>>(new Set());
+  const isMutedRef = useRef<boolean>(false);
+  const isPartnerSpeakingRef = useRef<boolean>(false);
+
+  // Per-turn transcript + WAV recording buffers
+  const silentTurnsRef = useRef<ChatTurn[]>([]);
+  const pendingInputRef = useRef<string>('');
+  const pendingOutputRef = useRef<string>('');
+  const pendingUserChunksRef = useRef<Float32Array[]>([]);
+  const preRollChunksRef = useRef<Float32Array[]>([]);
+  const userSpokeInTurnRef = useRef<boolean>(false);
+  const createdAudioUrlsRef = useRef<string[]>([]);
+
+  // Replay audio refs & hint fetch cancellation
+  const replayAudioElRef = useRef<HTMLAudioElement | null>(null);
+  const hintsAbortRef = useRef<AbortController | null>(null);
+  const repeatTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    isMutedRef.current = isMuted;
+  }, [isMuted]);
+
+  useEffect(() => {
+    isPartnerSpeakingRef.current = isPartnerSpeaking;
+  }, [isPartnerSpeaking]);
+
+  useEffect(() => {
+    ambienceRef.current?.setMuted(!roomAudioEnabled);
+  }, [roomAudioEnabled]);
+
+  useEffect(() => {
+    if (sessionState !== 'live') return;
+    const id = window.setInterval(() => {
+      setCallSeconds((s) => s + 1);
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [sessionState]);
+
+  const stopReplayPlayback = useCallback(() => {
+    stopActiveAudio();
+    if (replayAudioElRef.current) {
+      replayAudioElRef.current.pause();
+      replayAudioElRef.current.src = '';
+      replayAudioElRef.current = null;
+    }
+    setPlayingReplayKey(null);
+    setLoadingTtsKey(null);
+  }, []);
+
+  const revokeAllAudioUrls = useCallback(() => {
+    createdAudioUrlsRef.current.forEach((url) => {
+      try {
+        URL.revokeObjectURL(url);
+      } catch {
+        // ignore
+      }
+    });
+    createdAudioUrlsRef.current = [];
+  }, []);
+
+  const stopScheduledPlayback = useCallback(() => {
+    activeSourcesRef.current.forEach((node) => {
+      try {
+        node.stop();
+      } catch {
+        // already ended
+      }
+    });
+    activeSourcesRef.current.clear();
+    nextStartTimeRef.current = 0;
+    setIsPartnerSpeaking(false);
+  }, []);
+
+  const refreshTeleprompterHints = useCallback(
+    async (partnerUtterance: string) => {
+      const cleaned = partnerUtterance.trim();
+      if (cleaned.length < 8) return;
+
+      hintsAbortRef.current?.abort();
+      const controller = new AbortController();
+      hintsAbortRef.current = controller;
+
+      setIsRefreshingHints(true);
+      try {
+        const res = await fetch('/api/simulate/hints', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          signal: controller.signal,
+          body: JSON.stringify({
+            scenario: {
+              title: scenario.title,
+              category: scenario.category,
+              partnerName: scenario.partnerName,
+              partnerRole: scenario.partnerRole,
+              register: scenario.register,
+              briefing: scenario.briefing,
+              customContext: scenario.customContext,
+              cvJobContext: scenario.cvJobContext,
+            },
+            level,
+            lastPartnerUtterance: cleaned,
+            recentHistory: silentTurnsRef.current
+              .slice(-6)
+              .map((t) => ({ role: t.role, german: t.german })),
+          }),
+        });
+        if (!res.ok) return;
+        const data = (await res.json()) as TeleprompterHints;
+        if (Array.isArray(data.starterPhrases) && data.starterPhrases.length > 0) {
+          setTeleprompterHints({
+            starterPhrases: data.starterPhrases.slice(0, 3),
+            keyVocabulary: Array.isArray(data.keyVocabulary) ? data.keyVocabulary.slice(0, 4) : [],
+          });
+        }
+      } catch {
+        // abort or silent fallback keeps current hints intact
+      } finally {
+        if (!controller.signal.aborted) {
+          setIsRefreshingHints(false);
+        }
+      }
+    },
+    [level, scenario]
+  );
+
+  const flushSilentTurns = useCallback(() => {
+    const userText = pendingInputRef.current.trim();
+    if (userText) {
+      let audioUrl: string | undefined;
+      if (pendingUserChunksRef.current.length > 0) {
+        audioUrl = encodeFloat32ChunksToWavBlobUrl(pendingUserChunksRef.current, 16000);
+        if (audioUrl) {
+          createdAudioUrlsRef.current.push(audioUrl);
+        }
+      }
+      silentTurnsRef.current.push({
+        id: `u-${Date.now()}-${Math.random()}`,
+        role: 'user',
+        german: userText,
+        timestamp: Date.now(),
+        audioUrl,
+      });
+      pendingInputRef.current = '';
+      pendingUserChunksRef.current = [];
+      preRollChunksRef.current = [];
+      userSpokeInTurnRef.current = false;
+    }
+
+    const partnerText = pendingOutputRef.current.trim();
+    if (partnerText) {
+      silentTurnsRef.current.push({
+        id: `p-${Date.now()}-${Math.random()}`,
+        role: 'partner',
+        german: partnerText,
+        timestamp: Date.now(),
+      });
+      setLiveCaptionText(partnerText);
+      refreshTeleprompterHints(partnerText);
+      pendingOutputRef.current = '';
+    }
+  }, [refreshTeleprompterHints]);
+
+  const teardownMediaAndSocket = useCallback(() => {
+    stopScheduledPlayback();
+    hintsAbortRef.current?.abort();
+
+    ambienceRef.current?.stop();
+    ambienceRef.current = null;
+    voiceAnalyserRef.current?.disconnect();
+    voiceAnalyserRef.current = null;
+    voiceOutputNodeRef.current?.cleanup();
+    voiceOutputNodeRef.current = null;
+
+    if (processorRef.current) {
+      processorRef.current.disconnect();
+      processorRef.current.onaudioprocess = null;
+      processorRef.current = null;
+    }
+    if (sourceNodeRef.current) {
+      sourceNodeRef.current.disconnect();
+      sourceNodeRef.current = null;
+    }
+    if (mediaStreamRef.current) {
+      mediaStreamRef.current.getTracks().forEach((t) => t.stop());
+      mediaStreamRef.current = null;
+    }
+    if (inputAudioCtxRef.current) {
+      inputAudioCtxRef.current.close().catch(() => {});
+      inputAudioCtxRef.current = null;
+    }
+    if (outputAudioCtxRef.current) {
+      outputAudioCtxRef.current.close().catch(() => {});
+      outputAudioCtxRef.current = null;
+    }
+    if (wsRef.current) {
+      try {
+        wsRef.current.close();
+      } catch {
+        // ignore
+      }
+      wsRef.current = null;
+    }
+    setMicLevel(0);
+  }, [stopScheduledPlayback]);
+
+  const playPcmChunk = useCallback((base64Data: string) => {
+    const outputCtx = outputAudioCtxRef.current;
+    if (!outputCtx) return;
+
+    if (outputCtx.state === 'suspended') {
+      outputCtx.resume().catch(() => {});
+    }
+
+    const float32 = decodePcm24Base64ToFloat32(base64Data);
+    if (float32.length === 0) return;
+
+    const buffer = outputCtx.createBuffer(1, float32.length, 24000);
+    buffer.copyToChannel(new Float32Array(float32), 0);
+
+    const now = outputCtx.currentTime;
+    const startTime = Math.max(now, nextStartTimeRef.current);
+
+    const source = outputCtx.createBufferSource();
+    source.buffer = buffer;
+    if (voiceAnalyserRef.current) {
+      source.connect(voiceAnalyserRef.current);
+    } else {
+      source.connect(voiceOutputNodeRef.current?.input ?? outputCtx.destination);
+    }
+    source.start(startTime);
+
+    nextStartTimeRef.current = startTime + buffer.duration;
+    activeSourcesRef.current.add(source);
+    setIsPartnerSpeaking(true);
+
+    source.onended = () => {
+      activeSourcesRef.current.delete(source);
+      if (activeSourcesRef.current.size === 0) {
+        setIsPartnerSpeaking(false);
+      }
+    };
+  }, []);
+
+  const startLiveEncounter = useCallback(async () => {
+    stopReplayPlayback();
+    teardownMediaAndSocket();
+    revokeAllAudioUrls();
+
+    setErrorMessage(null);
+    setEvaluation(null);
+    setRecordedTurns([]);
+    setCallSeconds(0);
+    setLiveCaptionText('');
+    setRepeatNotice(false);
+    setTeleprompterHints(buildSeedHints(scenario));
+
+    silentTurnsRef.current = [];
+    pendingInputRef.current = '';
+    pendingOutputRef.current = '';
+    pendingUserChunksRef.current = [];
+    preRollChunksRef.current = [];
+    userSpokeInTurnRef.current = false;
+    setSessionState('connecting');
+
+    try {
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        throw new Error('Ihr Browser unterstützt keine Echtzeit-Mikrofonaufnahme.');
+      }
+
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+      });
+      mediaStreamRef.current = stream;
+
+      const inputCtx = new AudioContext({ sampleRate: 16000 });
+      const outputCtx = new AudioContext({ sampleRate: 24000 });
+      await inputCtx.resume();
+      await outputCtx.resume();
+      inputAudioCtxRef.current = inputCtx;
+      outputAudioCtxRef.current = outputCtx;
+
+      const outputChain = createInPersonVoiceOutputNode(outputCtx, isInPersonScene);
+      voiceOutputNodeRef.current = outputChain;
+
+      const analyser = outputCtx.createAnalyser();
+      analyser.fftSize = 256;
+      analyser.smoothingTimeConstant = 0.5;
+      analyser.connect(outputChain.input);
+      voiceAnalyserRef.current = analyser;
+
+      const ambienceKind = getAmbienceKind(scenario.id, scenario.category);
+      const ambience = startRoomAmbience(outputCtx, ambienceKind);
+      ambience.setMuted(!roomAudioEnabled);
+      ambienceRef.current = ambience;
+
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const ws = new WebSocket(`${proto}//${window.location.host}/api/live`);
+      wsRef.current = ws;
+
+      ws.onopen = () => {
+        ws.send(
+          JSON.stringify({
+            type: 'init',
+            level,
+            scenario: {
+              title: scenario.title,
+              category: scenario.category,
+              location: scenario.location,
+              partnerName: scenario.partnerName,
+              partnerRole: scenario.partnerRole,
+              register: scenario.register,
+              voiceName: scenario.voiceName,
+              briefing: scenario.briefing,
+              objectives: scenario.objectives,
+              customContext: scenario.customContext,
+              cvJobContext: scenario.cvJobContext,
+            },
+          })
+        );
+      };
+
+      ws.onmessage = (event) => {
+        try {
+          const msg = JSON.parse(event.data as string) as {
+            type: string;
+            data?: string;
+            text?: string;
+            error?: string;
+          };
+
+          if (msg.type === 'ready') {
+            setSessionState('live');
+            const source = inputCtx.createMediaStreamSource(stream);
+            const processor = inputCtx.createScriptProcessor(4096, 1, 1);
+            sourceNodeRef.current = source;
+            processorRef.current = processor;
+
+            processor.onaudioprocess = (e) => {
+              if (isMutedRef.current) {
+                setMicLevel(0);
+                return;
+              }
+              const channel = e.inputBuffer.getChannelData(0);
+              const rms = computeRms(channel);
+              setMicLevel(Math.min(1, rms * 8));
+
+              // Capture resampled 16kHz audio for Replay Moments
+              const resampled = resampleFloat32(channel, inputCtx.sampleRate, 16000);
+              const copy = new Float32Array(resampled.length);
+              copy.set(resampled);
+
+              if (userSpokeInTurnRef.current) {
+                // Cap single turn capture around 60 seconds (~240 chunks at 4096/16kHz)
+                if (pendingUserChunksRef.current.length < 240) {
+                  pendingUserChunksRef.current.push(copy);
+                }
+              } else {
+                // Keep small ~1.5s pre-roll while waiting for speech onset
+                preRollChunksRef.current.push(copy);
+                if (preRollChunksRef.current.length > 6) {
+                  preRollChunksRef.current.shift();
+                }
+                const speechDetected =
+                  rms >= 0.015 || pendingInputRef.current.trim().length > 0;
+                if (speechDetected && !isPartnerSpeakingRef.current) {
+                  userSpokeInTurnRef.current = true;
+                  pendingUserChunksRef.current.push(...preRollChunksRef.current);
+                  preRollChunksRef.current = [];
+                }
+              }
+
+              if (ws.readyState === WebSocket.OPEN) {
+                const encoded = float32ToResampledInt16Base64(
+                  channel,
+                  inputCtx.sampleRate,
+                  16000
+                );
+                ws.send(JSON.stringify({ type: 'audio', data: encoded }));
+              }
+            };
+
+            source.connect(processor);
+            processor.connect(inputCtx.destination);
+          } else if (msg.type === 'audio' && msg.data) {
+            playPcmChunk(msg.data);
+          } else if (msg.type === 'interrupted') {
+            stopScheduledPlayback();
+            flushSilentTurns();
+          } else if (msg.type === 'inputTranscript' && msg.text) {
+            pendingInputRef.current += ` ${msg.text}`;
+            if (!userSpokeInTurnRef.current && preRollChunksRef.current.length > 0) {
+              userSpokeInTurnRef.current = true;
+              pendingUserChunksRef.current.push(...preRollChunksRef.current);
+              preRollChunksRef.current = [];
+            }
+          } else if (msg.type === 'outputTranscript' && msg.text) {
+            pendingOutputRef.current += ` ${msg.text}`;
+            setLiveCaptionText(pendingOutputRef.current.trim());
+          } else if (msg.type === 'turnComplete') {
+            flushSilentTurns();
+          } else if (msg.type === 'error') {
+            setErrorMessage(msg.error || 'Verbindungsfehler beim Live-Gespräch.');
+            setSessionState('error');
+            teardownMediaAndSocket();
+          } else if (msg.type === 'closed') {
+            flushSilentTurns();
+          }
+        } catch {
+          // ignore malformed frames
+        }
+      };
+
+      ws.onerror = () => {
+        setErrorMessage('Audio-Verbindung konnte nicht aufgebaut werden.');
+        setSessionState('error');
+        teardownMediaAndSocket();
+      };
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error
+          ? err.message
+          : 'Mikrofon konnte nicht aktiviert werden. Bitte prüfen Sie die Berechtigung.'
+      );
+      setSessionState('error');
+      teardownMediaAndSocket();
+    }
+  }, [
+    flushSilentTurns,
+    isInPersonScene,
+    level,
+    playPcmChunk,
+    revokeAllAudioUrls,
+    roomAudioEnabled,
+    scenario,
+    stopReplayPlayback,
+    stopScheduledPlayback,
+    teardownMediaAndSocket,
+  ]);
+
+  useEffect(() => {
+    startLiveEncounter();
+    return () => {
+      if (repeatTimerRef.current) {
+        window.clearTimeout(repeatTimerRef.current);
+      }
+      stopReplayPlayback();
+      teardownMediaAndSocket();
+      revokeAllAudioUrls();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [scenario.id, level]);
+
+  const handleRepeatLastQuestion = () => {
+    const ws = wsRef.current;
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    ws.send(JSON.stringify({ type: 'repeat' }));
+    setRepeatNotice(true);
+    if (repeatTimerRef.current) {
+      window.clearTimeout(repeatTimerRef.current);
+    }
+    repeatTimerRef.current = window.setTimeout(() => {
+      setRepeatNotice(false);
+    }, 2600);
+  };
+
+  const handleEndAndEvaluate = async () => {
+    flushSilentTurns();
+    teardownMediaAndSocket();
+    setShowNotesDrawer(false);
+    setSessionState('ended');
+
+    const capturedTurns = [...silentTurnsRef.current];
+    setRecordedTurns(capturedTurns);
+    const userTurnCount = capturedTurns.filter((t) => t.role === 'user').length;
+    if (capturedTurns.length === 0 || userTurnCount === 0) {
+      return;
+    }
+
+    setIsEvaluating(true);
+    try {
+      const res = await fetch('/api/simulate/evaluate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          scenario: {
+            title: scenario.title,
+            category: scenario.category,
+            register: scenario.register,
+            objectives: scenario.objectives,
+            cvJobContext: scenario.cvJobContext,
+          },
+          level,
+          turns: capturedTurns.map((t) => ({ role: t.role, german: t.german })),
+          completedObjectiveIds: [],
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || 'Auswertung fehlgeschlagen.');
+      }
+
+      const evalData = data as SessionEvaluation;
+      setEvaluation(evalData);
+      onSaveSession({
+        id: sessionId,
+        scenarioId: scenario.id,
+        scenarioTitle: scenario.title,
+        category: scenario.category,
+        level,
+        completedObjectives: scenario.objectives.length,
+        totalObjectives: scenario.objectives.length,
+        turnCount: userTurnCount,
+        timestamp: Date.now(),
+        // Strip ephemeral blob: URLs before saving to localStorage
+        turns: capturedTurns.map(({ audioUrl: _omit, ...rest }) => rest),
+        evaluation: evalData,
+      });
+    } catch (err) {
+      setErrorMessage(err instanceof Error ? err.message : 'Auswertung fehlgeschlagen.');
+    } finally {
+      setIsEvaluating(false);
+    }
+  };
+
+  const handleToggleUserReplay = (key: string, audioUrl?: string) => {
+    if (!audioUrl) return;
+    if (playingReplayKey === key) {
+      stopReplayPlayback();
+      return;
+    }
+    stopReplayPlayback();
+    const audio = new Audio(audioUrl);
+    replayAudioElRef.current = audio;
+    setPlayingReplayKey(key);
+    audio.onended = () => {
+      if (replayAudioElRef.current === audio) {
+        replayAudioElRef.current = null;
+      }
+      setPlayingReplayKey((curr) => (curr === key ? null : curr));
+    };
+    audio.onerror = () => {
+      if (replayAudioElRef.current === audio) {
+        replayAudioElRef.current = null;
+      }
+      setPlayingReplayKey((curr) => (curr === key ? null : curr));
+    };
+    audio.play().catch(() => {
+      setPlayingReplayKey(null);
+    });
+  };
+
+  const handleToggleNativeTts = async (key: string, text: string) => {
+    if (playingReplayKey === key) {
+      stopReplayPlayback();
+      return;
+    }
+    stopReplayPlayback();
+    setLoadingTtsKey(key);
+    try {
+      setPlayingReplayKey(key);
+      await playGermanTts(text, scenario.voiceName, scenario.voiceStyle, () => {
+        setPlayingReplayKey((curr) => (curr === key ? null : curr));
+      });
+    } catch {
+      setPlayingReplayKey(null);
+    } finally {
+      setLoadingTtsKey(null);
+    }
+  };
+
+  const recordedUserTurns = recordedTurns.filter((t) => t.role === 'user');
+
+  const statusLabel =
+    sessionState === 'connecting'
+      ? isInPersonScene
+        ? 'Szene wird betreten…'
+        : 'Videocall wird aufgebaut…'
+      : sessionState === 'live'
+        ? isPartnerSpeaking
+          ? `${scenario.partnerName} spricht…`
+          : isMuted
+            ? 'Mikrofon stummgeschaltet'
+            : isInPersonScene
+              ? `${scenario.partnerName} steht bei Ihnen und hört zu`
+              : `${scenario.partnerName} hört zu`
+        : sessionState === 'error'
+          ? 'Verbindung unterbrochen'
+          : 'Bereit';
+
+  return (
+    <div className="mx-auto max-w-[1360px] px-6 py-6">
+      <div className="mb-5 flex flex-wrap items-center justify-between gap-4 border-b border-slate-200 pb-4">
+        <div className="flex items-center gap-4">
+          <button
+            type="button"
+            onClick={() => {
+              stopReplayPlayback();
+              teardownMediaAndSocket();
+              onBack();
+            }}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <ArrowLeft className="h-3.5 w-3.5" />
+            <span>Übersicht</span>
+          </button>
+
+          <div>
+            <h1 className="font-display text-lg font-semibold text-slate-950 leading-tight">
+              {scenario.title}
+            </h1>
+            <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-xs text-slate-500">
+              <span>{scenario.location}</span>
+              <span aria-hidden="true">·</span>
+              <span>{isInPersonScene ? 'Vor Ort (persönlich)' : 'Video-Konferenz'}</span>
+              <span aria-hidden="true">·</span>
+              <span>{scenario.register}</span>
+              <span aria-hidden="true">·</span>
+              <span className="font-mono tabular-nums">GER {level}</span>
+            </div>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-3">
+          <div
+            role="group"
+            aria-label="Sprachniveau"
+            className="flex items-center gap-1 rounded-lg bg-slate-100 p-1"
+          >
+            {(['A2', 'B1', 'B2', 'C1'] as CefrLevel[]).map((lvl) => (
+              <button
+                key={lvl}
+                type="button"
+                onClick={() => onChangeLevel(lvl)}
+                className={`rounded-md px-2.5 py-1 font-mono text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  level === lvl
+                    ? 'bg-white text-slate-950 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                {lvl}
+              </button>
+            ))}
+          </div>
+
+          <button
+            type="button"
+            onClick={() => {
+              stopReplayPlayback();
+              teardownMediaAndSocket();
+              onSwitchToTextMode();
+            }}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Keyboard className="h-3.5 w-3.5" />
+            <span>Schreibmodus</span>
+          </button>
+        </div>
+      </div>
+
+      {sessionState !== 'ended' ? (
+        <section
+          aria-label={isInPersonScene ? 'Vor-Ort-Begegnung' : 'Live-Videokonferenz'}
+          className="relative overflow-hidden rounded-2xl border border-slate-800 bg-slate-950 text-white min-h-[640px] flex flex-col justify-between shadow-lg"
+        >
+          {/* Photorealistic environment backdrop */}
+          <img
+            src={scenario.imagePath}
+            alt=""
+            aria-hidden="true"
+            referrerPolicy="no-referrer"
+            className={`absolute inset-0 h-full w-full object-cover ${
+              isInPersonScene ? 'opacity-65' : 'opacity-30 blur-[3px] scale-105'
+            }`}
+          />
+          <div
+            aria-hidden="true"
+            className={`absolute inset-0 ${
+              isInPersonScene
+                ? 'bg-gradient-to-t from-slate-950/90 via-slate-950/45 to-slate-950/65'
+                : 'bg-gradient-to-b from-slate-950/80 via-slate-950/70 to-slate-950/95'
+            }`}
+          />
+
+          {/* Top Call Status Bar */}
+          <div className="relative z-10 flex flex-wrap items-center justify-between gap-4 px-6 pt-5 text-xs text-slate-200">
+            <div className="flex items-center gap-3">
+              {isInPersonScene ? (
+                <MapPin className="h-4 w-4 text-sky-400 shrink-0" />
+              ) : (
+                <Video className="h-4 w-4 text-sky-400 shrink-0" />
+              )}
+              <div className="flex items-center gap-2">
+                {sessionState === 'live' && (
+                  <span
+                    className={`h-2 w-2 rounded-full ${
+                      isPartnerSpeaking ? 'bg-emerald-400 animate-pulse' : 'bg-sky-400'
+                    }`}
+                  />
+                )}
+                <span className="font-medium text-white">{statusLabel}</span>
+              </div>
+              {sessionState === 'live' && (
+                <span className="rounded-md border border-white/15 bg-slate-900/70 px-2 py-0.5 font-mono text-[11px] tabular-nums text-slate-300">
+                  {formatTimer(callSeconds)}
+                </span>
+              )}
+            </div>
+
+            <div className="flex items-center gap-2.5">
+              {repeatNotice && (
+                <span className="rounded-md border border-sky-400/40 bg-sky-950/80 px-2.5 py-1 text-[11px] text-sky-200">
+                  Wiederholung angefragt…
+                </span>
+              )}
+
+              {isInPersonScene && (
+                <button
+                  type="button"
+                  onClick={() => setRoomAudioEnabled((v) => !v)}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-white/20 bg-slate-950/60 px-3 py-1.5 text-xs font-medium text-slate-100 hover:bg-slate-900/80 transition-colors cursor-pointer"
+                >
+                  {roomAudioEnabled ? (
+                    <Volume2 className="h-3.5 w-3.5 text-sky-400" />
+                  ) : (
+                    <VolumeX className="h-3.5 w-3.5 text-slate-400" />
+                  )}
+                  <span>{roomAudioEnabled ? 'Umgebungston an' : 'Umgebungston aus'}</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          {/* Center Speaker Stage + Self-View Tile + Optional Live Captions */}
+          <div className="relative z-10 flex flex-1 flex-col items-center justify-center px-6 py-6 text-center">
+            <div className="relative">
+              <div
+                aria-hidden="true"
+                className={`absolute -inset-2.5 rounded-3xl transition-all duration-300 ${
+                  isPartnerSpeaking
+                    ? 'bg-emerald-400/20 ring-2 ring-emerald-400/80 shadow-[0_0_42px_rgba(52,211,153,0.35)]'
+                    : 'bg-white/5 ring-1 ring-white/15'
+                }`}
+              />
+              <img
+                src={scenario.portraitPath}
+                alt={`${scenario.partnerName}, ${scenario.partnerRole}`}
+                referrerPolicy="no-referrer"
+                className={`relative object-cover object-top shadow-2xl ${
+                  isInPersonScene
+                    ? 'h-64 w-64 sm:h-72 sm:w-72 rounded-3xl'
+                    : 'h-60 w-60 sm:h-72 sm:w-72 rounded-2xl'
+                }`}
+              />
+
+              {sessionState === 'live' && (
+                <div
+                  className={`absolute bottom-3 left-1/2 -translate-x-1/2 inline-flex items-center gap-2 rounded-full px-3 py-1 text-[11px] font-medium backdrop-blur-md transition-colors ${
+                    isPartnerSpeaking
+                      ? 'bg-emerald-950/85 text-emerald-200 border border-emerald-400/40'
+                      : 'bg-slate-950/75 text-slate-300 border border-white/15'
+                  }`}
+                >
+                  <span className="flex items-end gap-0.5 h-3">
+                    {[0.45, 0.9, 0.65].map((w, i) => (
+                      <span
+                        key={i}
+                        style={{
+                          height: isPartnerSpeaking ? `${Math.round(w * 12)}px` : '3px',
+                        }}
+                        className={`w-0.5 rounded-full transition-all duration-150 ${
+                          isPartnerSpeaking ? 'bg-emerald-400 animate-pulse' : 'bg-slate-400'
+                        }`}
+                      />
+                    ))}
+                  </span>
+                  <span>{isPartnerSpeaking ? 'Spricht…' : 'Hört zu'}</span>
+                </div>
+              )}
+            </div>
+
+            <div className="mt-5">
+              <h2 className="font-display text-2xl font-semibold text-white">
+                {scenario.partnerName}
+              </h2>
+              <p className="mt-0.5 text-sm text-slate-300">
+                {scenario.partnerRole} · {scenario.location}
+              </p>
+            </div>
+
+            {sessionState === 'connecting' && (
+              <div className="mt-4 flex items-center gap-2 text-sm text-slate-200">
+                <Loader2 className="h-4 w-4 animate-spin text-sky-400" />
+                <span>Audio wird verbunden…</span>
+              </div>
+            )}
+
+            {sessionState === 'error' && errorMessage && (
+              <div className="mt-4 max-w-md rounded-xl border border-rose-400/30 bg-rose-950/75 px-4 py-3 text-xs text-rose-100">
+                <p>{errorMessage}</p>
+                <button
+                  type="button"
+                  onClick={startLiveEncounter}
+                  className="mt-3 inline-flex items-center gap-1.5 rounded-lg bg-white px-4 py-2 text-xs font-medium text-slate-950 hover:bg-slate-100 cursor-pointer"
+                >
+                  <Mic className="h-3.5 w-3.5" />
+                  <span>Erneut verbinden</span>
+                </button>
+              </div>
+            )}
+
+            {/* Toggleable German Closed Captions */}
+            {showCaptions && sessionState === 'live' && (
+              <div
+                aria-live="polite"
+                className="mt-5 max-w-2xl rounded-xl border border-white/15 bg-slate-950/85 px-4 py-2.5 text-sm leading-relaxed text-slate-100 backdrop-blur-md"
+              >
+                {liveCaptionText ? (
+                  <span>
+                    <strong className="font-medium text-sky-300">
+                      {scenario.partnerName}:{' '}
+                    </strong>
+                    {liveCaptionText}
+                  </span>
+                ) : (
+                  <span className="text-xs text-slate-400">
+                    Deutsche Untertitel aktiv — Text erscheint beim Sprechen…
+                  </span>
+                )}
+              </div>
+            )}
+
+            {/* Corner Self-View / Mic Meter Tile */}
+            {sessionState === 'live' && (
+              <div
+                aria-label="Selbstansicht und Mikrofonpegel"
+                className="mt-5 sm:mt-0 sm:absolute sm:bottom-5 sm:right-6 flex items-center gap-3 rounded-xl border border-white/15 bg-slate-900/90 px-3.5 py-2.5 text-left shadow-lg backdrop-blur-md"
+              >
+                <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-slate-800 text-slate-300 shrink-0">
+                  {isMuted ? (
+                    <MicOff className="h-4 w-4 text-amber-400" />
+                  ) : (
+                    <User className="h-4 w-4 text-sky-300" />
+                  )}
+                </div>
+
+                <div className="min-w-[132px]">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-medium text-white">Sie</span>
+                    <span className="text-[10px] text-slate-400">
+                      {isMuted
+                        ? 'Stumm'
+                        : micLevel > 0.08
+                          ? 'Überträgt klar'
+                          : 'Bereit'}
+                    </span>
+                  </div>
+                  <div className="mt-1.5 flex h-3 items-end gap-1">
+                    {[0.25, 0.5, 0.75, 1, 0.75, 0.5, 0.25].map((weight, i) => {
+                      const barHeight = isMuted
+                        ? 3
+                        : Math.max(3, Math.round(micLevel * 12 * weight + 3));
+                      return (
+                        <span
+                          key={i}
+                          style={{ height: `${barHeight}px` }}
+                          className={`flex-1 rounded-full transition-all duration-75 ${
+                            isMuted
+                              ? 'bg-slate-600'
+                              : micLevel > 0.08
+                                ? 'bg-emerald-400'
+                                : 'bg-sky-500/60'
+                          }`}
+                        />
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Discreet Slide-Over Teleprompter Drawer ("Notizen / Hilfe") */}
+          {showNotesDrawer && (
+            <aside
+              aria-label="Notizen und Hilfe"
+              className="absolute inset-y-0 right-0 z-30 flex w-full max-w-sm flex-col border-l border-white/15 bg-slate-950/95 text-left text-slate-100 shadow-2xl backdrop-blur-md"
+            >
+              <div className="flex items-center justify-between border-b border-white/10 px-5 py-4">
+                <div>
+                  <div className="flex items-center gap-2">
+                    <FileText className="h-4 w-4 text-sky-400" />
+                    <h3 className="font-display text-sm font-semibold text-white">
+                      Notizen / Hilfe
+                    </h3>
+                    {isRefreshingHints && (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin text-sky-400" />
+                    )}
+                  </div>
+                  <p className="mt-0.5 text-[11px] text-slate-400">
+                    Diskrete Stichpunkte passend zur letzten Frage
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowNotesDrawer(false)}
+                  aria-label="Notizen schließen"
+                  className="rounded-lg p-1.5 text-slate-400 hover:bg-white/10 hover:text-white cursor-pointer"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+
+              <div className="flex-1 overflow-y-auto px-5 py-4 space-y-5">
+                <div>
+                  <span className="text-[11px] font-medium uppercase tracking-wider text-sky-300">
+                    Natürliche Satzanfänge
+                  </span>
+                  <div className="mt-2.5 space-y-2.5">
+                    {teleprompterHints.starterPhrases.map((phrase, idx) => (
+                      <div
+                        key={idx}
+                        className="rounded-lg border border-white/10 bg-white/5 p-3"
+                      >
+                        <p className="text-xs font-medium leading-relaxed text-white">
+                          „{phrase.german}“
+                        </p>
+                        <p className="mt-1 text-[11px] text-slate-400">{phrase.english}</p>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                {teleprompterHints.keyVocabulary.length > 0 && (
+                  <div className="border-t border-white/10 pt-4">
+                    <span className="text-[11px] font-medium uppercase tracking-wider text-emerald-300">
+                      Schlüsselbegriffe für Ihre Antwort
+                    </span>
+                    <div className="mt-2.5 space-y-2">
+                      {teleprompterHints.keyVocabulary.map((vocab, idx) => (
+                        <div
+                          key={idx}
+                          className="rounded-lg border border-white/10 bg-white/5 px-3 py-2"
+                        >
+                          <div className="flex items-baseline justify-between gap-2">
+                            <span className="text-xs font-semibold text-white">
+                              {vocab.german}
+                            </span>
+                            <span className="text-[10px] text-slate-400">{vocab.hint}</span>
+                          </div>
+                          <p className="mt-0.5 text-[11px] text-slate-300">{vocab.english}</p>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {scenario.cvJobContext && (
+                  <div className="border-t border-white/10 pt-4">
+                    <span className="text-[11px] font-medium uppercase tracking-wider text-slate-400">
+                      Ihre hinterlegten Stichpunkte
+                    </span>
+                    <p className="mt-1.5 whitespace-pre-wrap text-xs leading-relaxed text-slate-300">
+                      {scenario.cvJobContext}
+                    </p>
+                  </div>
+                )}
+              </div>
+            </aside>
+          )}
+
+          {/* Standard Teleconference Bottom Call Controls Bar */}
+          <div className="relative z-20 border-t border-white/10 bg-slate-950/85 px-4 py-4 backdrop-blur-md">
+            <div className="flex flex-wrap items-center justify-center gap-2.5">
+              {sessionState === 'idle' || sessionState === 'error' ? (
+                <button
+                  type="button"
+                  onClick={startLiveEncounter}
+                  className="inline-flex h-11 items-center gap-2 rounded-lg bg-sky-600 px-6 text-sm font-medium text-white hover:bg-sky-500 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Mic className="h-4 w-4" />
+                  <span>Gespräch beginnen</span>
+                </button>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setIsMuted((m) => !m)}
+                    className={`inline-flex h-11 items-center gap-2 rounded-lg border px-4 text-xs sm:text-sm font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                      isMuted
+                        ? 'border-amber-400/50 bg-amber-500/20 text-amber-100 hover:bg-amber-500/30'
+                        : 'border-white/20 bg-white/10 text-white hover:bg-white/20'
+                    }`}
+                  >
+                    {isMuted ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
+                    <span>{isMuted ? 'Mikrofon aus' : 'Mikrofon an'}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleRepeatLastQuestion}
+                    disabled={sessionState !== 'live'}
+                    title="Entschuldigung, die Verbindung war kurz schlecht…"
+                    className="inline-flex h-11 items-center gap-2 rounded-lg border border-white/20 bg-white/10 px-4 text-xs sm:text-sm font-medium text-white hover:bg-white/20 disabled:opacity-40 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <RefreshCw className="h-4 w-4" />
+                    <span>Frage wiederholen</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setShowCaptions((c) => !c)}
+                    className={`inline-flex h-11 items-center gap-2 rounded-lg border px-4 text-xs sm:text-sm font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                      showCaptions
+                        ? 'border-sky-400/50 bg-sky-500/20 text-sky-100 hover:bg-sky-500/30'
+                        : 'border-white/20 bg-white/10 text-white hover:bg-white/20'
+                    }`}
+                  >
+                    <Captions className="h-4 w-4" />
+                    <span>{showCaptions ? 'Untertitel: An' : 'Untertitel: Aus'}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => setShowNotesDrawer((n) => !n)}
+                    className={`inline-flex h-11 items-center gap-2 rounded-lg border px-4 text-xs sm:text-sm font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                      showNotesDrawer
+                        ? 'border-sky-400/50 bg-sky-500/20 text-sky-100 hover:bg-sky-500/30'
+                        : 'border-white/20 bg-white/10 text-white hover:bg-white/20'
+                    }`}
+                  >
+                    <FileText className="h-4 w-4" />
+                    <span>Notizen / Hilfe</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={startLiveEncounter}
+                    className="inline-flex h-11 items-center gap-2 rounded-lg border border-white/20 bg-white/10 px-4 text-xs sm:text-sm font-medium text-white hover:bg-white/20 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <RotateCcw className="h-4 w-4" />
+                    <span>Neu starten</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleEndAndEvaluate}
+                    className="inline-flex h-11 items-center gap-2 rounded-lg bg-rose-600 px-5 text-xs sm:text-sm font-medium text-white hover:bg-rose-500 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <PhoneOff className="h-4 w-4" />
+                    <span>Gespräch beenden</span>
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+        </section>
+      ) : (
+        /* Post-Call "HR Debrief" Scorecard */
+        <section className="rounded-xl border border-slate-200 bg-white p-6 sm:p-8">
+          <div className="flex flex-wrap items-start justify-between gap-4 border-b border-slate-200 pb-5">
+            <div>
+              <p className="text-xs font-medium text-sky-700">
+                Gespräch beendet · Dauer {formatTimer(callSeconds)}
+              </p>
+              <h2 className="mt-1 font-display text-2xl font-semibold text-slate-950">
+                HR-Debrief &amp; Auswertung: {scenario.title}
+              </h2>
+            </div>
+
+            <div className="flex items-center gap-3">
+              <button
+                type="button"
+                onClick={startLiveEncounter}
+                className="inline-flex items-center gap-2 rounded-lg bg-sky-700 px-4 py-2 text-xs font-medium text-white hover:bg-sky-800 cursor-pointer"
+              >
+                <Mic className="h-3.5 w-3.5" />
+                <span>Neues Gespräch starten</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  stopReplayPlayback();
+                  onBack();
+                }}
+                className="rounded-lg border border-slate-200 px-4 py-2 text-xs font-medium text-slate-700 hover:bg-slate-50 cursor-pointer"
+              >
+                Zur Übersicht
+              </button>
+            </div>
+          </div>
+
+          {isEvaluating ? (
+            <div className="flex items-center gap-3 py-12 text-sm text-slate-600">
+              <Loader2 className="h-5 w-5 animate-spin text-sky-700" />
+              <span>Ihr gesprochenes Deutsch, Register und Formulierungen werden ausgewertet…</span>
+            </div>
+          ) : evaluation ? (
+            <div className="mt-6 space-y-8">
+              {/* Top Diagnostic Row: Register Check + Filler Words */}
+              {(evaluation.registerCheck || evaluation.fillerWordCheck) && (
+                <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                  {evaluation.registerCheck && (
+                    <div
+                      className={`rounded-xl border p-4 ${
+                        evaluation.registerCheck.status === 'konsequent'
+                          ? 'border-emerald-200 bg-emerald-50/50'
+                          : 'border-amber-200 bg-amber-50/50'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-semibold text-slate-900">
+                          Register &amp; Etikette ({scenario.register})
+                        </span>
+                        <span
+                          className={`inline-flex items-center gap-1 text-xs font-medium ${
+                            evaluation.registerCheck.status === 'konsequent'
+                              ? 'text-emerald-700'
+                              : 'text-amber-700'
+                          }`}
+                        >
+                          {evaluation.registerCheck.status === 'konsequent' ? (
+                            <CheckCircle2 className="h-3.5 w-3.5" />
+                          ) : (
+                            <AlertTriangle className="h-3.5 w-3.5" />
+                          )}
+                          <span>
+                            {evaluation.registerCheck.status === 'konsequent'
+                              ? 'Konsequent eingehalten'
+                              : 'Registerwechsel erkannt'}
+                          </span>
+                        </span>
+                      </div>
+                      <p className="mt-2 text-xs leading-relaxed text-slate-700">
+                        {evaluation.registerCheck.verdict}
+                      </p>
+                      {evaluation.registerCheck.flaggedSlips.length > 0 && (
+                        <ul className="mt-2 space-y-1 text-xs text-amber-900">
+                          {evaluation.registerCheck.flaggedSlips.map((slip, idx) => (
+                            <li key={idx}>• {slip}</li>
+                          ))}
+                        </ul>
+                      )}
+                    </div>
+                  )}
+
+                  {evaluation.fillerWordCheck && (
+                    <div
+                      className={`rounded-xl border p-4 ${
+                        evaluation.fillerWordCheck.count === 0
+                          ? 'border-emerald-200 bg-emerald-50/50'
+                          : 'border-amber-200 bg-amber-50/50'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-semibold text-slate-900">
+                          Füllwörter &amp; Sprachwechsel
+                        </span>
+                        <span
+                          className={`font-mono text-xs font-medium tabular-nums ${
+                            evaluation.fillerWordCheck.count === 0
+                              ? 'text-emerald-700'
+                              : 'text-amber-700'
+                          }`}
+                        >
+                          {evaluation.fillerWordCheck.count === 0
+                            ? '0 englische Ausrutscher'
+                            : `${evaluation.fillerWordCheck.count} englische Füllwörter`}
+                        </span>
+                      </div>
+                      {evaluation.fillerWordCheck.detectedFillers.length > 0 && (
+                        <div className="mt-2 flex flex-wrap gap-1.5">
+                          {evaluation.fillerWordCheck.detectedFillers.map((word, idx) => (
+                            <span
+                              key={idx}
+                              className="rounded border border-amber-300 bg-white px-2 py-0.5 font-mono text-[11px] text-amber-900"
+                            >
+                              „{word}“
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                      <p className="mt-2 text-xs leading-relaxed text-slate-700">
+                        {evaluation.fillerWordCheck.tip}
+                      </p>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Phrasing Upgrades & Replay Moments */}
+              {evaluation.phrasingUpgrades && evaluation.phrasingUpgrades.length > 0 && (
+                <div className="border-t border-slate-200 pt-6">
+                  <div className="flex flex-wrap items-baseline justify-between gap-2">
+                    <h3 className="font-display text-base font-semibold text-slate-950">
+                      Stärkere Formulierungen &amp; Replay Moments
+                    </h3>
+                    <span className="text-xs text-slate-500">
+                      Eigene Sprachaufnahme direkt mit der Muttersprachler-Version vergleichen
+                    </span>
+                  </div>
+
+                  <div className="mt-4 space-y-4">
+                    {evaluation.phrasingUpgrades.map((upgrade, idx) => {
+                      const matchedUserTurn =
+                        recordedUserTurns[upgrade.turnIndex] ?? recordedUserTurns[idx];
+                      const userKey = `user-${idx}`;
+                      const nativeKey = `native-${idx}`;
+                      const isPlayingUser = playingReplayKey === userKey;
+                      const isPlayingNative = playingReplayKey === nativeKey;
+                      const isLoadingNative = loadingTtsKey === nativeKey;
+
+                      return (
+                        <div
+                          key={idx}
+                          className="rounded-xl border border-slate-200 bg-slate-50/50 p-4"
+                        >
+                          <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                            <div className="rounded-lg border border-slate-200 bg-white p-3.5">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-[11px] font-medium text-slate-500">
+                                  Was Sie gesagt haben
+                                </span>
+                                {matchedUserTurn?.audioUrl ? (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      handleToggleUserReplay(userKey, matchedUserTurn.audioUrl)
+                                    }
+                                    className="inline-flex items-center gap-1.5 rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-slate-100 cursor-pointer"
+                                  >
+                                    {isPlayingUser ? (
+                                      <Square className="h-3 w-3 fill-current text-rose-600" />
+                                    ) : (
+                                      <Play className="h-3 w-3 fill-current text-slate-700" />
+                                    )}
+                                    <span>
+                                      {isPlayingUser ? 'Stopp' : 'Eigene Aufnahme'}
+                                    </span>
+                                  </button>
+                                ) : (
+                                  <span className="text-[11px] text-slate-400">
+                                    Transkript
+                                  </span>
+                                )}
+                              </div>
+                              <p className="mt-2 text-sm leading-relaxed text-slate-700">
+                                „{upgrade.userSaid}“
+                              </p>
+                            </div>
+
+                            <div className="rounded-lg border border-sky-200 bg-sky-50/40 p-3.5">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-[11px] font-medium text-sky-800">
+                                  Muttersprachler-Upgrade
+                                </span>
+                                <button
+                                  type="button"
+                                  disabled={isLoadingNative}
+                                  onClick={() =>
+                                    handleToggleNativeTts(nativeKey, upgrade.nativeUpgrade)
+                                  }
+                                  className="inline-flex items-center gap-1.5 rounded-md border border-sky-200 bg-white px-2.5 py-1 text-[11px] font-medium text-sky-800 hover:bg-sky-50 disabled:opacity-50 cursor-pointer"
+                                >
+                                  {isLoadingNative ? (
+                                    <Loader2 className="h-3 w-3 animate-spin" />
+                                  ) : isPlayingNative ? (
+                                    <Square className="h-3 w-3 fill-current text-rose-600" />
+                                  ) : (
+                                    <Volume2 className="h-3.5 w-3.5 text-sky-700" />
+                                  )}
+                                  <span>
+                                    {isPlayingNative ? 'Stopp' : 'Muttersprachler-Version'}
+                                  </span>
+                                </button>
+                              </div>
+                              <p className="mt-2 text-sm font-medium leading-relaxed text-slate-950">
+                                „{upgrade.nativeUpgrade}“
+                              </p>
+                            </div>
+                          </div>
+
+                          <p className="mt-2.5 text-xs leading-relaxed text-slate-600">
+                            {upgrade.explanation}
+                          </p>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {/* GER Assessment Summary + 4-Criterion Rubric */}
+              <div className="grid grid-cols-1 gap-8 border-t border-slate-200 pt-6 lg:grid-cols-12">
+                <div className="lg:col-span-5 space-y-5">
+                  <div>
+                    <span className="text-xs text-slate-500">Eingeschätztes Sprachniveau</span>
+                    <p className="mt-1 font-display text-3xl font-bold font-mono text-slate-950">
+                      {evaluation.estimatedCefr}
+                    </p>
+                  </div>
+                  <p className="text-sm leading-relaxed text-slate-700">{evaluation.summary}</p>
+                  <div className="border-t border-slate-100 pt-4">
+                    <h3 className="text-xs font-medium text-slate-700">Stärken</h3>
+                    <ul className="mt-2 space-y-1.5 text-sm text-slate-600">
+                      {evaluation.strengths.map((s, i) => (
+                        <li key={i}>• {s}</li>
+                      ))}
+                    </ul>
+                  </div>
+                  <div className="border-t border-slate-100 pt-4">
+                    <h3 className="text-xs font-medium text-slate-700">Nächster Übungsschritt</h3>
+                    <p className="mt-1.5 text-sm leading-relaxed text-slate-600">
+                      {evaluation.nextStepAdvice}
+                    </p>
+                  </div>
+                </div>
+
+                <div className="lg:col-span-7 space-y-4 lg:border-l lg:border-slate-200 lg:pl-8">
+                  <h3 className="inline-flex items-center gap-2 text-xs font-medium text-slate-700">
+                    <ClipboardCheck className="h-4 w-4 text-sky-700" />
+                    <span>Bewertungsraster</span>
+                  </h3>
+                  <div className="divide-y divide-slate-100">
+                    {evaluation.rubric.map((item, idx) => (
+                      <div key={idx} className="py-3.5 first:pt-0">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-sm font-semibold text-slate-900">
+                            {item.criterion}
+                          </span>
+                          <span
+                            className={`text-xs font-medium ${
+                              item.rating === 'Stark'
+                                ? 'text-emerald-700'
+                                : item.rating === 'Solide'
+                                  ? 'text-sky-700'
+                                  : 'text-amber-700'
+                            }`}
+                          >
+                            {item.rating}
+                          </span>
+                        </div>
+                        <p className="mt-1 text-sm leading-relaxed text-slate-600">
+                          {item.feedback}
+                        </p>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            </div>
+          ) : (
+            <p className="mt-6 text-sm text-slate-600">
+              {errorMessage ||
+                'Das Gespräch wurde beendet, bevor gesprochene Sätze erfasst werden konnten. Starten Sie jederzeit ein neues Gespräch.'}
+            </p>
+          )}
+        </section>
+      )}
+    </div>
+  );
+}
