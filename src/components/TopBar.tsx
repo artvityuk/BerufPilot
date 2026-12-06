@@ -1,17 +1,39 @@
+import { Clock } from 'lucide-react';
+import type { PlanTier } from '../types.ts';
+
 export type AppView = 'hub' | 'interview' | 'vocab' | 'progress';
 
 interface TopBarProps {
   activeView: AppView;
   inSimulation: boolean;
+  remainingSeconds: number;
+  planTier: PlanTier;
   onNavigate: (view: AppView) => void;
   onOpenCustomModal: () => void;
+  onOpenPaywall: () => void;
+}
+
+function formatBalanceBadge(seconds: number, planTier: PlanTier): string {
+  const safe = Math.max(0, Math.floor(seconds));
+  if (planTier === 'free') {
+    const m = Math.floor(safe / 60)
+      .toString()
+      .padStart(2, '0');
+    const s = (safe % 60).toString().padStart(2, '0');
+    return `${m}:${s} Free`;
+  }
+  const mins = Math.max(1, Math.ceil(safe / 60));
+  return `${mins} Min.`;
 }
 
 export function TopBar({
   activeView,
   inSimulation,
+  remainingSeconds,
+  planTier,
   onNavigate,
   onOpenCustomModal,
+  onOpenPaywall,
 }: TopBarProps) {
   const navItems: Array<{ id: AppView; label: string }> = [
     { id: 'interview', label: 'Vorstellungsgespräch' },
@@ -19,6 +41,8 @@ export function TopBar({
     { id: 'vocab', label: 'Wortschatz' },
     { id: 'progress', label: 'Fortschritt' },
   ];
+
+  const isLow = remainingSeconds <= 60;
 
   return (
     <header className="sticky top-0 z-30 border-b border-slate-200 bg-white/95 backdrop-blur-sm">
@@ -60,7 +84,21 @@ export function TopBar({
           })}
         </nav>
 
-        <div className="flex items-center shrink-0">
+        <div className="flex items-center gap-2.5 shrink-0">
+          <button
+            type="button"
+            onClick={onOpenPaywall}
+            title="Verbleibende Gesprächszeit — Klicken zum Aufladen"
+            className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 font-mono text-xs font-medium tabular-nums transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              isLow
+                ? 'border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100'
+                : 'border-slate-200 bg-slate-50 text-slate-700 hover:border-sky-300 hover:bg-sky-50 hover:text-sky-900'
+            }`}
+          >
+            <Clock className="h-3.5 w-3.5 shrink-0" />
+            <span>{formatBalanceBadge(remainingSeconds, planTier)}</span>
+          </button>
+
           <button
             type="button"
             onClick={onOpenCustomModal}

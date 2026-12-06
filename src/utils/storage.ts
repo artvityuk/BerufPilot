@@ -53,3 +53,21 @@ export function deleteSavedSession(id: string): SavedSession[] {
   localStorage.setItem(SESSIONS_KEY, JSON.stringify(next));
   return next;
 }
+
+const CUSTOM_PREVIEW_KEY = 'berufpilot_custom_preview_used_v1';
+
+export function loadCustomPreviewUsed(): boolean {
+  try {
+    return localStorage.getItem(CUSTOM_PREVIEW_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function markCustomPreviewUsed(): void {
+  try {
+    localStorage.setItem(CUSTOM_PREVIEW_KEY, '1');
+  } catch {
+    // ignore storage failures
+  }
+}

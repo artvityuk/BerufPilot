@@ -2,12 +2,16 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
+  Bookmark,
+  BookmarkCheck,
   Captions,
   CheckCircle2,
   ClipboardCheck,
+  Clock,
   FileText,
   Keyboard,
   Loader2,
+  Lock,
   MapPin,
   Mic,
   MicOff,
@@ -25,10 +29,13 @@ import {
 import type {
   CefrLevel,
   ChatTurn,
+  PaywallReason,
+  PlanTier,
   SavedSession,
   Scenario,
   SessionEvaluation,
   TeleprompterHints,
+  VocabItem,
 } from '../types.ts';
 import {
   createInPersonVoiceOutputNode,
@@ -41,6 +48,7 @@ import {
   authFetch,
   ensureSessionToken,
   getWsAuthProtocols,
+  updateAuthQuota,
 } from '../utils/authClient.ts';
 import {
   computeRms,
@@ -53,8 +61,13 @@ import {
 interface LiveVoiceStageProps {
   scenario: Scenario;
   level: CefrLevel;
+  remainingSeconds: number;
+  planTier: PlanTier;
+  savedVocab: VocabItem[];
+  onSaveVocab: (item: VocabItem) => void;
   onChangeLevel: (level: CefrLevel) => void;
   onSaveSession: (session: SavedSession) => void;
+  onQuotaExhausted: (reason: PaywallReason) => void;
   onSwitchToTextMode: () => void;
   onBack: () => void;
 }
@@ -85,8 +98,13 @@ function formatStrictnessLabel(strictness?: Scenario['strictness']): string {
 export function LiveVoiceStage({
   scenario,
   level,
+  remainingSeconds,
+  planTier,
+  savedVocab,
+  onSaveVocab,
   onChangeLevel,
   onSaveSession,
+  onQuotaExhausted,
   onSwitchToTextMode,
   onBack,
 }: LiveVoiceStageProps) {
@@ -100,6 +118,7 @@ export function LiveVoiceStage({
   const [isPartnerSpeaking, setIsPartnerSpeaking] = useState(false);
   const [micLevel, setMicLevel] = useState(0);
   const [callSeconds, setCallSeconds] = useState(0);
+  const [liveBalanceSeconds, setLiveBalanceSeconds] = useState(remainingSeconds);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   // Toggleable captions (OFF by default for listening realism) & discreet notes drawer
@@ -114,6 +133,7 @@ export function LiveVoiceStage({
 
   // Post-call HR Debrief state
   const [isEvaluating, setIsEvaluating] = useState(false);
+  const [debriefLocked, setDebriefLocked] = useState(false);
   const [evaluation, setEvaluation] = useState<SessionEvaluation | null>(null);
   const [recordedTurns, setRecordedTurns] = useState<ChatTurn[]>([]);
   const [playingReplayKey, setPlayingReplayKey] = useState<string | null>(null);
@@ -166,9 +186,14 @@ export function LiveVoiceStage({
   }, [roomAudioEnabled]);
 
   useEffect(() => {
+    setLiveBalanceSeconds(remainingSeconds);
+  }, [remainingSeconds]);
+
+  useEffect(() => {
     if (sessionState !== 'live') return;
     const id = window.setInterval(() => {
       setCallSeconds((s) => s + 1);
+      setLiveBalanceSeconds((b) => Math.max(0, b - 1));
     }, 1000);
     return () => window.clearInterval(id);
   }, [sessionState]);
@@ -387,6 +412,7 @@ export function LiveVoiceStage({
 
     setErrorMessage(null);
     setEvaluation(null);
+    setDebriefLocked(false);
     setRecordedTurns([]);
     setCallSeconds(0);
     setLiveCaptionText('');
@@ -407,6 +433,13 @@ export function LiveVoiceStage({
     setSessionState('connecting');
 
     try {
+      if (remainingSeconds <= 0) {
+        onQuotaExhausted('quota_exhausted');
+        throw new Error(
+          'Ihre Gesprächsminuten sind aufgebraucht. Laden Sie Minuten auf, um fortzufahren.'
+        );
+      }
+
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
         throw new Error('Ihr Browser unterstützt keine Echtzeit-Mikrofonaufnahme.');
       }
@@ -482,12 +515,18 @@ export function LiveVoiceStage({
             text?: string;
             error?: string;
             liveSessionId?: string;
+            remainingSeconds?: number;
+            planTier?: PlanTier;
             turns?: Array<{ role: 'partner' | 'user'; german: string; timestamp?: number }>;
           };
 
           if (msg.type === 'ready') {
             if (msg.liveSessionId) {
               liveSessionIdRef.current = msg.liveSessionId;
+            }
+            if (typeof msg.remainingSeconds === 'number') {
+              setLiveBalanceSeconds(msg.remainingSeconds);
+              updateAuthQuota(msg.remainingSeconds, msg.planTier);
             }
             setSessionState('live');
             const source = inputCtx.createMediaStreamSource(stream);
@@ -541,6 +580,16 @@ export function LiveVoiceStage({
 
             source.connect(processor);
             processor.connect(inputCtx.destination);
+          } else if (msg.type === 'quota') {
+            if (typeof msg.remainingSeconds === 'number') {
+              setLiveBalanceSeconds(msg.remainingSeconds);
+              updateAuthQuota(msg.remainingSeconds, msg.planTier);
+            }
+          } else if (msg.type === 'quota_exhausted') {
+            setLiveBalanceSeconds(0);
+            updateAuthQuota(0, msg.planTier);
+            void handleEndAndEvaluate(true);
+            onQuotaExhausted('quota_exhausted');
           } else if (msg.type === 'audio' && msg.data) {
             playPcmChunk(msg.data);
           } else if (msg.type === 'interrupted') {
@@ -601,7 +650,9 @@ export function LiveVoiceStage({
     flushSilentTurns,
     isInPersonScene,
     level,
+    onQuotaExhausted,
     playPcmChunk,
+    remainingSeconds,
     revokeAllAudioUrls,
     roomAudioEnabled,
     scenario,
@@ -650,7 +701,7 @@ export function LiveVoiceStage({
     });
   };
 
-  const handleEndAndEvaluate = async () => {
+  const handleEndAndEvaluate = async (quotaCutoff = false) => {
     flushSilentTurns();
 
     const ws = wsRef.current;
@@ -694,7 +745,34 @@ export function LiveVoiceStage({
 
     setRecordedTurns(capturedTurns);
     const userTurnCount = capturedTurns.filter((t) => t.role === 'user').length;
+
+    const persistSession = (evalData?: SessionEvaluation) => {
+      if (capturedTurns.length === 0) return;
+      onSaveSession({
+        id: sessionId,
+        scenarioId: scenario.id,
+        scenarioTitle: scenario.title,
+        category: scenario.category,
+        level,
+        completedObjectives: evalData ? scenario.objectives.length : Math.min(1, scenario.objectives.length),
+        totalObjectives: scenario.objectives.length,
+        turnCount: Math.max(1, userTurnCount),
+        timestamp: Date.now(),
+        turns: capturedTurns.map(({ audioUrl: _omit, ...rest }) => rest),
+        evaluation: evalData,
+      });
+    };
+
     if (capturedTurns.length === 0 || (userTurnCount === 0 && !liveSessionIdRef.current)) {
+      if (quotaCutoff) {
+        setDebriefLocked(true);
+      }
+      return;
+    }
+
+    if (quotaCutoff && planTier === 'free') {
+      persistSession(undefined);
+      setDebriefLocked(true);
       return;
     }
 
@@ -717,6 +795,11 @@ export function LiveVoiceStage({
           completedObjectiveIds: [],
         }),
       });
+      if (res.status === 402) {
+        persistSession(undefined);
+        setDebriefLocked(true);
+        return;
+      }
       const data = await res.json();
       if (!res.ok) {
         throw new Error(data.error || 'Auswertung fehlgeschlagen.');
@@ -724,21 +807,9 @@ export function LiveVoiceStage({
 
       const evalData = data as SessionEvaluation;
       setEvaluation(evalData);
-      onSaveSession({
-        id: sessionId,
-        scenarioId: scenario.id,
-        scenarioTitle: scenario.title,
-        category: scenario.category,
-        level,
-        completedObjectives: scenario.objectives.length,
-        totalObjectives: scenario.objectives.length,
-        turnCount: Math.max(1, userTurnCount),
-        timestamp: Date.now(),
-        // Strip ephemeral blob: URLs before saving to localStorage
-        turns: capturedTurns.map(({ audioUrl: _omit, ...rest }) => rest),
-        evaluation: evalData,
-      });
+      persistSession(evalData);
     } catch (err) {
+      persistSession(undefined);
       setErrorMessage(err instanceof Error ? err.message : 'Auswertung fehlgeschlagen.');
     } finally {
       setIsEvaluating(false);
@@ -929,9 +1000,21 @@ export function LiveVoiceStage({
                 <span className="font-medium text-white">{statusLabel}</span>
               </div>
               {sessionState === 'live' && (
-                <span className="rounded-md border border-white/15 bg-slate-900/70 px-2 py-0.5 font-mono text-[11px] tabular-nums text-slate-300">
-                  {formatTimer(callSeconds)}
-                </span>
+                <div className="flex items-center gap-2">
+                  <span className="rounded-md border border-white/15 bg-slate-900/70 px-2 py-0.5 font-mono text-[11px] tabular-nums text-slate-300">
+                    {formatTimer(callSeconds)}
+                  </span>
+                  <span
+                    className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-mono text-[11px] tabular-nums ${
+                      liveBalanceSeconds <= 45
+                        ? 'border-amber-400/50 bg-amber-950/75 text-amber-200'
+                        : 'border-white/15 bg-slate-900/70 text-slate-300'
+                    }`}
+                  >
+                    <Clock className="h-3 w-3" />
+                    <span>Restzeit {formatTimer(liveBalanceSeconds)}</span>
+                  </span>
+                </div>
               )}
             </div>
 
@@ -1314,7 +1397,7 @@ export function LiveVoiceStage({
 
                   <button
                     type="button"
-                    onClick={handleEndAndEvaluate}
+                    onClick={() => handleEndAndEvaluate(false)}
                     className="inline-flex h-11 items-center gap-2 rounded-lg bg-rose-600 px-5 text-xs sm:text-sm font-medium text-white hover:bg-rose-500 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                   >
                     <PhoneOff className="h-4 w-4" />
@@ -1573,6 +1656,98 @@ export function LiveVoiceStage({
                 </div>
               )}
 
+              {/* VocabularyDeck Bridge: Save Learned Interview Phrases */}
+              {evaluation.keyVocabularyLearned && evaluation.keyVocabularyLearned.length > 0 && (
+                <div className="border-t border-slate-200 pt-6">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                      <h3 className="font-display text-base font-semibold text-slate-950">
+                        Wichtige Redemittel aus diesem Gespräch
+                      </h3>
+                      <p className="mt-0.5 text-xs text-slate-500">
+                        Direkt in Ihr Wortschatz-Deck übernehmen und später trainieren
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        evaluation.keyVocabularyLearned?.forEach((item, idx) => {
+                          onSaveVocab({
+                            id: `v-live-${Date.now()}-${idx}`,
+                            german: item.german,
+                            grammarHint: item.grammarHint,
+                            english: item.english,
+                            example: item.example,
+                            scenarioTitle: scenario.title,
+                          });
+                        });
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-sky-200 bg-sky-50 px-3.5 py-2 text-xs font-medium text-sky-900 hover:bg-sky-100 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <BookmarkCheck className="h-3.5 w-3.5 text-sky-700" />
+                      <span>Alle Redemittel im Deck speichern</span>
+                    </button>
+                  </div>
+
+                  <div className="mt-4 grid grid-cols-1 gap-3 md:grid-cols-2">
+                    {evaluation.keyVocabularyLearned.map((item, idx) => {
+                      const alreadySaved = savedVocab.some(
+                        (v) => v.german.trim().toLowerCase() === item.german.trim().toLowerCase()
+                      );
+                      return (
+                        <div
+                          key={idx}
+                          className="flex flex-col justify-between rounded-xl border border-slate-200 bg-slate-50/50 p-4"
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <div>
+                              <p className="text-sm font-semibold text-slate-950">
+                                {item.german}
+                              </p>
+                              <p className="mt-0.5 text-xs text-slate-500">
+                                {item.grammarHint} · {item.english}
+                              </p>
+                            </div>
+                            <button
+                              type="button"
+                              disabled={alreadySaved}
+                              onClick={() =>
+                                onSaveVocab({
+                                  id: `v-live-${Date.now()}-${idx}`,
+                                  german: item.german,
+                                  grammarHint: item.grammarHint,
+                                  english: item.english,
+                                  example: item.example,
+                                  scenarioTitle: scenario.title,
+                                })
+                              }
+                              className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium shrink-0 cursor-pointer ${
+                                alreadySaved
+                                  ? 'bg-emerald-50 text-emerald-700'
+                                  : 'bg-white border border-slate-200 text-sky-700 hover:bg-sky-50'
+                              }`}
+                            >
+                              {alreadySaved ? (
+                                <>
+                                  <BookmarkCheck className="h-3.5 w-3.5" />
+                                  <span>Gespeichert</span>
+                                </>
+                              ) : (
+                                <>
+                                  <Bookmark className="h-3.5 w-3.5" />
+                                  <span>Merken</span>
+                                </>
+                              )}
+                            </button>
+                          </div>
+                          <p className="mt-2 text-xs italic text-slate-600">„{item.example}“</p>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+
               {/* GER Assessment Summary + 4-Criterion Rubric */}
               <div className="grid grid-cols-1 gap-8 border-t border-slate-200 pt-6 lg:grid-cols-12">
                 <div className="lg:col-span-5 space-y-5">
@@ -1631,6 +1806,51 @@ export function LiveVoiceStage({
                   </div>
                 </div>
               </div>
+            </div>
+          ) : debriefLocked ? (
+            <div className="mt-6 space-y-6">
+              <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-5">
+                <div className="flex flex-wrap items-start justify-between gap-4">
+                  <div className="max-w-xl">
+                    <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-amber-900">
+                      <Lock className="h-3.5 w-3.5" />
+                      <span>Kostenlose Testminuten beendet · Transkript im Fortschritt gespeichert</span>
+                    </div>
+                    <h3 className="mt-1.5 font-display text-lg font-semibold text-slate-950">
+                      Vollständige Grammatik-, Register- &amp; Formulierungskorrekturen freischalten
+                    </h3>
+                    <p className="mt-1 text-xs leading-relaxed text-slate-700">
+                      Sie haben {recordedUserTurns.length} eigene Gesprächsbeiträge gesprochen. Mit dem Relocation Pass oder Career Pro erhalten Sie sofort das komplette HR-Debrief mit Hauptsatz-/Nebensatz-Korrekturen, Sie/du-Prüfung und Muttersprachler-Upgrades.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => onQuotaExhausted('debrief_locked')}
+                    className="inline-flex items-center gap-2 rounded-lg bg-sky-700 px-4 py-2.5 text-xs font-medium text-white hover:bg-sky-800 whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <Lock className="h-3.5 w-3.5" />
+                    <span>Vollständiges Debrief freischalten</span>
+                  </button>
+                </div>
+              </div>
+
+              {recordedTurns.length > 0 && (
+                <div className="rounded-xl border border-slate-200 bg-slate-50/60 p-5">
+                  <h4 className="text-xs font-semibold text-slate-800">
+                    Erfasstes Gesprächsprotokoll ({recordedTurns.length} Beiträge)
+                  </h4>
+                  <div className="mt-3 space-y-2.5 max-h-72 overflow-y-auto">
+                    {recordedTurns.map((turn) => (
+                      <div key={turn.id} className="rounded-lg border border-slate-200 bg-white px-3.5 py-2.5 text-xs">
+                        <span className="font-semibold text-slate-900">
+                          {turn.role === 'partner' ? scenario.partnerName : 'Sie'}:{' '}
+                        </span>
+                        <span className="text-slate-700">{turn.german}</span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
           ) : (
             <p className="mt-6 text-sm text-slate-600">

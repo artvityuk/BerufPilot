@@ -18,6 +18,7 @@ import {
 import type {
   CefrLevel,
   ChatTurn,
+  PaywallReason,
   SavedSession,
   Scenario,
   SessionEvaluation,
@@ -35,6 +36,7 @@ interface SimulationStageProps {
   savedVocab: VocabItem[];
   onSaveVocab: (item: VocabItem) => void;
   onSaveSession: (session: SavedSession) => void;
+  onQuotaExhausted: (reason: PaywallReason) => void;
   onSwitchToVoiceMode?: () => void;
   onBack: () => void;
 }
@@ -48,6 +50,7 @@ export function SimulationStage({
   savedVocab,
   onSaveVocab,
   onSaveSession,
+  onQuotaExhausted,
   onSwitchToVoiceMode,
   onBack,
 }: SimulationStageProps) {
@@ -106,6 +109,10 @@ export function SimulationStage({
       });
 
       const data = await res.json();
+      if (res.status === 402) {
+        onQuotaExhausted('quota_exhausted');
+        throw new Error(data.error || 'Ihre Gesprächsminuten sind aufgebraucht.');
+      }
       if (!res.ok) {
         throw new Error(data.error || 'Could not start simulation.');
       }
@@ -225,6 +232,10 @@ export function SimulationStage({
             body: JSON.stringify({ audioBase64, mimeType }),
           });
           const data = await res.json();
+          if (res.status === 402) {
+            onQuotaExhausted('quota_exhausted');
+            throw new Error(data.error || 'Ihre Gesprächsminuten sind aufgebraucht.');
+          }
           if (!res.ok) {
             throw new Error(data.error || 'Transkription fehlgeschlagen.');
           }
@@ -282,6 +293,10 @@ export function SimulationStage({
       });
 
       const data = await res.json();
+      if (res.status === 402) {
+        onQuotaExhausted('quota_exhausted');
+        throw new Error(data.error || 'Ihre Gesprächsminuten sind aufgebraucht.');
+      }
       if (!res.ok) {
         throw new Error(data.error || 'Antwort konnte nicht verarbeitet werden.');
       }
@@ -391,6 +406,10 @@ export function SimulationStage({
         }),
       });
       const data = await res.json();
+      if (res.status === 402) {
+        onQuotaExhausted('debrief_locked');
+        throw new Error(data.error || 'Auswertung erfordert aktive Gesprächsminuten.');
+      }
       if (!res.ok) {
         throw new Error(data.error || 'Auswertung fehlgeschlagen.');
       }

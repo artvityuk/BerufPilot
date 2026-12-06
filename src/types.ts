@@ -2,6 +2,15 @@ export type CefrLevel = 'A2' | 'B1' | 'B2' | 'C1';
 
 export type InterviewStrictness = 'friendly' | 'standard' | 'challenging';
 
+export type PlanTier = 'free' | 'relocation' | 'career_pro';
+
+export type PaywallReason =
+  | 'quota_exhausted'
+  | 'custom_job'
+  | 'challenging_mode'
+  | 'debrief_locked'
+  | 'top_up';
+
 export type ScenarioCategory =
   | 'Alltag & Reisen'
   | 'Beruf & Interview'
@@ -125,6 +134,13 @@ export interface PhrasingUpgrade {
   explanation: string;
 }
 
+export interface DebriefVocabItem {
+  german: string;
+  grammarHint: string;
+  english: string;
+  example: string;
+}
+
 export interface SessionEvaluation {
   summary: string;
   estimatedCefr: CefrLevel;
@@ -136,6 +152,7 @@ export interface SessionEvaluation {
   fillerWordCheck?: FillerWordCheck;
   phrasingUpgrades?: PhrasingUpgrade[];
   grammarWordOrderNotes?: string[];
+  keyVocabularyLearned?: DebriefVocabItem[];
 }
 
 export interface SavedSession {

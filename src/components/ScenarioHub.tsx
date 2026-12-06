@@ -1,6 +1,6 @@
 import { useState } from 'react';
-import { ArrowRight, Briefcase, Building2, ChevronDown, ChevronUp, FileText, MessageSquare, Plane, Sparkles, Stethoscope, TrainFront } from 'lucide-react';
-import type { CefrLevel, InterviewStrictness, Scenario, ScenarioCategory } from '../types.ts';
+import { ArrowRight, Briefcase, Building2, ChevronDown, ChevronUp, FileText, Lock, MessageSquare, PhoneCall, Plane, Sparkles, Stethoscope, TrainFront } from 'lucide-react';
+import type { CefrLevel, InterviewStrictness, PaywallReason, PlanTier, Scenario, ScenarioCategory } from '../types.ts';
 
 interface ScenarioHubProps {
   scenarios: Scenario[];
@@ -12,8 +12,12 @@ interface ScenarioHubProps {
   onSelectCategory: (cat: 'Alle' | ScenarioCategory) => void;
   cvJobContext: string;
   onChangeCvJobContext: (val: string) => void;
+  isFirstVisit: boolean;
+  planTier: PlanTier;
   onStartScenario: (scenario: Scenario) => void;
+  onStartInstantDemo: () => void;
   onOpenCustomModal: (preset?: 'interview' | 'travel') => void;
+  onOpenPaywall: (reason: PaywallReason) => void;
 }
 
 const LEVELS: Array<{ id: CefrLevel; hint: string }> = [
@@ -80,8 +84,12 @@ export function ScenarioHub({
   onSelectCategory,
   cvJobContext,
   onChangeCvJobContext,
+  isFirstVisit,
+  planTier,
   onStartScenario,
+  onStartInstantDemo,
   onOpenCustomModal,
+  onOpenPaywall,
 }: ScenarioHubProps) {
   const [showCvDrawer, setShowCvDrawer] = useState(false);
 
@@ -160,18 +168,24 @@ export function ScenarioHub({
                 >
                   {STRICTNESS_MODES.map((mode) => {
                     const active = selectedStrictness === mode.id;
+                    const locked = planTier === 'free' && mode.id === 'challenging';
                     return (
                       <button
                         key={mode.id}
                         type="button"
-                        onClick={() => onSelectStrictness(mode.id)}
-                        className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                        onClick={() =>
+                          locked
+                            ? onOpenPaywall('challenging_mode')
+                            : onSelectStrictness(mode.id)
+                        }
+                        className={`inline-flex items-center justify-center gap-1 rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                           active
                             ? 'bg-white text-slate-950 shadow-xs'
                             : 'text-slate-600 hover:text-slate-900'
                         }`}
                       >
-                        {mode.label}
+                        {locked && <Lock className="h-3 w-3 text-slate-400" />}
+                        <span>{mode.label}</span>
                       </button>
                     );
                   })}
@@ -285,6 +299,44 @@ export function ScenarioHub({
           </div>
         )}
       </section>
+
+      {isFirstVisit && (
+        <section
+          aria-label="Sofort-Demo"
+          className="mt-8 rounded-2xl border border-sky-200 bg-gradient-to-r from-sky-50 via-white to-slate-50 p-6 sm:p-7"
+        >
+          <div className="flex flex-col gap-5 lg:flex-row lg:items-center lg:justify-between">
+            <div className="flex items-start gap-4">
+              <img
+                src="/src/assets/images/portrait_hr_klein_1796501679915.jpg"
+                alt="Sabine Weber, Senior HR Partner"
+                referrerPolicy="no-referrer"
+                className="hidden sm:block h-16 w-16 rounded-xl object-cover border border-sky-200 shrink-0"
+              />
+              <div>
+                <p className="text-xs font-semibold text-sky-800">
+                  Ohne Anmeldung testen · 4 Minuten Live-Audio inklusive
+                </p>
+                <h2 className="mt-1 font-display text-xl font-semibold text-slate-950">
+                  Kostenloses 4-Minuten-HR-Erstgespräch jetzt sofort testen
+                </h2>
+                <p className="mt-1 max-w-2xl text-sm text-slate-600">
+                  Starten Sie direkt den Video-Call mit Sabine Weber (Senior HR Partner, München) — mit Tech-Check, Selbstvorstellung und direktem Sprachfeedback auf Niveau {selectedLevel}.
+                </p>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={onStartInstantDemo}
+              className="inline-flex items-center justify-center gap-2 rounded-xl bg-sky-700 px-5 py-3 text-sm font-medium text-white shadow-xs hover:bg-sky-800 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <PhoneCall className="h-4 w-4" />
+              <span>Demo-Call mit Sabine starten</span>
+            </button>
+          </div>
+        </section>
+      )}
 
       <section className="mt-10">
         <div className="grid grid-cols-1 gap-6 md:grid-cols-2 lg:grid-cols-3">

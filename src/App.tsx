@@ -1,6 +1,7 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { CustomScenarioModal } from './components/CustomScenarioModal.tsx';
 import { LiveVoiceStage } from './components/LiveVoiceStage.tsx';
+import { PaywallModal } from './components/PaywallModal.tsx';
 import { ProgressView } from './components/ProgressView.tsx';
 import { ScenarioHub } from './components/ScenarioHub.tsx';
 import { SimulationStage } from './components/SimulationStage.tsx';
@@ -11,15 +12,25 @@ import { SCENARIOS } from './data/scenarios.ts';
 import type {
   CefrLevel,
   InterviewStrictness,
+  PaywallReason,
   SavedSession,
   Scenario,
   ScenarioCategory,
   VocabItem,
 } from './types.ts';
 import {
+  getAuthQuotaState,
+  subscribeAuthQuota,
+  subscribeQuotaExhausted,
+  syncAuthQuota,
+} from './utils/authClient.ts';
+import type { AuthQuotaState } from './utils/authClient.ts';
+import {
   deleteSavedSession,
+  loadCustomPreviewUsed,
   loadSavedSessions,
   loadSavedVocab,
+  markCustomPreviewUsed,
   removeVocabItem,
   saveCompletedSession,
   saveVocabItem,
@@ -37,8 +48,30 @@ export default function App() {
   const [customModalPreset, setCustomModalPreset] = useState<'interview' | 'travel' | null>(null);
   const [cvJobContext, setCvJobContext] = useState('');
 
+  const [quota, setQuota] = useState<AuthQuotaState>(() => getAuthQuotaState());
+  const [paywallReason, setPaywallReason] = useState<PaywallReason | null>(null);
+  const [freeCustomPreviewUsed, setFreeCustomPreviewUsed] = useState<boolean>(() =>
+    loadCustomPreviewUsed()
+  );
+
   const [savedVocab, setSavedVocab] = useState<VocabItem[]>(() => loadSavedVocab());
   const [savedSessions, setSavedSessions] = useState<SavedSession[]>(() => loadSavedSessions());
+
+  useEffect(() => {
+    const unsubQuota = subscribeAuthQuota(setQuota);
+    const unsubExhausted = subscribeQuotaExhausted(() => {
+      setPaywallReason((curr) => curr ?? 'quota_exhausted');
+    });
+    void syncAuthQuota();
+    return () => {
+      unsubQuota();
+      unsubExhausted();
+    };
+  }, []);
+
+  const openPaywall = (reason: PaywallReason) => {
+    setPaywallReason(reason);
+  };
 
   const handleNavigate = (view: AppView) => {
     setActiveScenario(null);
@@ -48,6 +81,14 @@ export default function App() {
     } else if (view === 'hub') {
       setSelectedCategory('Alltag & Reisen');
     }
+  };
+
+  const handleSelectStrictness = (mode: InterviewStrictness) => {
+    if (quota.planTier === 'free' && mode === 'challenging') {
+      openPaywall('challenging_mode');
+      return;
+    }
+    setSelectedStrictness(mode);
   };
 
   const handleSaveVocab = (item: VocabItem) => {
@@ -67,6 +108,15 @@ export default function App() {
   };
 
   const handleStartScenario = (scenario: Scenario) => {
+    if (scenario.isCustom && scenario.category === 'Beruf & Interview' && quota.planTier === 'free') {
+      if (freeCustomPreviewUsed) {
+        openPaywall('custom_job');
+        return;
+      }
+      markCustomPreviewUsed();
+      setFreeCustomPreviewUsed(true);
+    }
+
     setSimulationMode('voice');
     const enrichedScenario: Scenario = {
       ...scenario,
@@ -84,7 +134,25 @@ export default function App() {
     setActiveScenario(enrichedScenario);
   };
 
+  const handleStartInstantDemo = () => {
+    const starterScenario = SCENARIOS[0];
+    setSimulationMode('voice');
+    setActiveScenario({
+      ...starterScenario,
+      strictness: 'standard',
+      cvJobContext: cvJobContext.trim() || starterScenario.cvJobContext,
+    });
+  };
+
   const handleCreateCustomScenario = (scenario: Scenario) => {
+    if (scenario.category === 'Beruf & Interview' && quota.planTier === 'free') {
+      if (freeCustomPreviewUsed) {
+        openPaywall('custom_job');
+        return;
+      }
+      markCustomPreviewUsed();
+      setFreeCustomPreviewUsed(true);
+    }
     setCustomModalPreset(null);
     setSimulationMode('voice');
     setActiveScenario(scenario);
@@ -95,10 +163,13 @@ export default function App() {
       <TopBar
         activeView={activeView}
         inSimulation={Boolean(activeScenario)}
+        remainingSeconds={quota.remainingSeconds}
+        planTier={quota.planTier}
         onNavigate={handleNavigate}
         onOpenCustomModal={() =>
           setCustomModalPreset(activeView === 'interview' ? 'interview' : 'travel')
         }
+        onOpenPaywall={() => openPaywall('top_up')}
       />
 
       <div className="flex-1">
@@ -107,8 +178,13 @@ export default function App() {
             <LiveVoiceStage
               scenario={activeScenario}
               level={selectedLevel}
+              remainingSeconds={quota.remainingSeconds}
+              planTier={quota.planTier}
+              savedVocab={savedVocab}
+              onSaveVocab={handleSaveVocab}
               onChangeLevel={setSelectedLevel}
               onSaveSession={handleSaveSession}
+              onQuotaExhausted={openPaywall}
               onSwitchToTextMode={() => setSimulationMode('text')}
               onBack={() => setActiveScenario(null)}
             />
@@ -120,6 +196,7 @@ export default function App() {
               savedVocab={savedVocab}
               onSaveVocab={handleSaveVocab}
               onSaveSession={handleSaveSession}
+              onQuotaExhausted={openPaywall}
               onSwitchToVoiceMode={() => setSimulationMode('voice')}
               onBack={() => setActiveScenario(null)}
             />
@@ -143,13 +220,17 @@ export default function App() {
             selectedLevel={selectedLevel}
             onSelectLevel={setSelectedLevel}
             selectedStrictness={selectedStrictness}
-            onSelectStrictness={setSelectedStrictness}
+            onSelectStrictness={handleSelectStrictness}
             selectedCategory={selectedCategory}
             onSelectCategory={setSelectedCategory}
             cvJobContext={cvJobContext}
             onChangeCvJobContext={setCvJobContext}
+            isFirstVisit={savedSessions.length === 0}
+            planTier={quota.planTier}
             onStartScenario={handleStartScenario}
+            onStartInstantDemo={handleStartInstantDemo}
             onOpenCustomModal={(preset) => setCustomModalPreset(preset ?? 'travel')}
+            onOpenPaywall={openPaywall}
           />
         )}
       </div>
@@ -158,8 +239,20 @@ export default function App() {
         <CustomScenarioModal
           initialPreset={customModalPreset}
           defaultStrictness={selectedStrictness}
+          planTier={quota.planTier}
+          freeCustomPreviewUsed={freeCustomPreviewUsed}
+          onQuotaExhausted={openPaywall}
           onClose={() => setCustomModalPreset(null)}
           onCreate={handleCreateCustomScenario}
+        />
+      )}
+
+      {paywallReason && (
+        <PaywallModal
+          reason={paywallReason}
+          remainingSeconds={quota.remainingSeconds}
+          planTier={quota.planTier}
+          onClose={() => setPaywallReason(null)}
         />
       )}
     </div>

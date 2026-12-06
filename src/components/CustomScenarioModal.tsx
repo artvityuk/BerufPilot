@@ -1,8 +1,10 @@
 import { useState } from 'react';
-import { Loader2, Sparkles, X } from 'lucide-react';
+import { Loader2, Lock, Sparkles, X } from 'lucide-react';
 import type {
   InterviewStrictness,
   KeyPhrase,
+  PaywallReason,
+  PlanTier,
   Scenario,
   ScenarioCategory,
   ScenarioObjective,
@@ -12,6 +14,9 @@ import { authFetch } from '../utils/authClient.ts';
 interface CustomScenarioModalProps {
   initialPreset?: 'interview' | 'travel';
   defaultStrictness?: InterviewStrictness;
+  planTier: PlanTier;
+  freeCustomPreviewUsed: boolean;
+  onQuotaExhausted: (reason: PaywallReason) => void;
   onClose: () => void;
   onCreate: (scenario: Scenario) => void;
 }
@@ -85,6 +90,9 @@ const TEMPLATES = [
 export function CustomScenarioModal({
   initialPreset = 'interview',
   defaultStrictness = 'standard',
+  planTier,
+  freeCustomPreviewUsed,
+  onQuotaExhausted,
   onClose,
   onCreate,
 }: CustomScenarioModalProps) {
@@ -131,6 +139,11 @@ export function CustomScenarioModal({
   };
 
   const handlePrepareFromPosting = async () => {
+    if (planTier === 'free' && freeCustomPreviewUsed) {
+      onQuotaExhausted('custom_job');
+      return;
+    }
+
     const cleaned = rawJobPosting.trim();
     if (cleaned.length < 20) {
       setPrepareError('Bitte fügen Sie mindestens 20 Zeichen der Stellenanzeige ein.');
@@ -151,6 +164,10 @@ export function CustomScenarioModal({
         }),
       });
       const data = (await res.json()) as PrepareInterviewResponse & { error?: string };
+      if (res.status === 402) {
+        onQuotaExhausted('quota_exhausted');
+        throw new Error(data.error || 'Ihre Gesprächsminuten sind aufgebraucht.');
+      }
       if (!res.ok) {
         throw new Error(data.error || 'Stellenanzeige konnte nicht analysiert werden.');
       }
@@ -187,6 +204,17 @@ export function CustomScenarioModal({
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!title.trim() || !details.trim()) return;
+
+    if (category === 'Beruf & Interview' && planTier === 'free') {
+      if (freeCustomPreviewUsed) {
+        onQuotaExhausted('custom_job');
+        return;
+      }
+      if (strictness === 'challenging') {
+        onQuotaExhausted('challenging_mode');
+        return;
+      }
+    }
 
     const customScenario: Scenario = {
       id: `custom-${Date.now()}`,
@@ -323,6 +351,21 @@ export function CustomScenarioModal({
                 </span>
               )}
             </div>
+            {planTier === 'free' && freeCustomPreviewUsed && (
+              <div className="mt-2.5 flex items-center justify-between gap-3 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+                <span className="inline-flex items-center gap-1.5">
+                  <Lock className="h-3.5 w-3.5 shrink-0" />
+                  <span>Kostenlose Stellenanzeigen-Vorschau bereits genutzt.</span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => onQuotaExhausted('custom_job')}
+                  className="font-semibold text-amber-950 underline cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  Unbegrenzt freischalten
+                </button>
+              </div>
+            )}
             <textarea
               rows={3}
               value={rawJobPosting}
@@ -483,12 +526,23 @@ export function CustomScenarioModal({
                 <select
                   id="custom-strictness"
                   value={strictness}
-                  onChange={(e) => setStrictness(e.target.value as InterviewStrictness)}
+                  onChange={(e) => {
+                    const nextVal = e.target.value as InterviewStrictness;
+                    if (planTier === 'free' && nextVal === 'challenging') {
+                      onQuotaExhausted('challenging_mode');
+                      return;
+                    }
+                    setStrictness(nextVal);
+                  }}
                   className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-sky-700 focus:outline-none"
                 >
                   <option value="friendly">Entspannt (warm &amp; geduldig)</option>
                   <option value="standard">Standard (strukturiert)</option>
-                  <option value="challenging">Anspruchsvoll (direkt &amp; kritisch)</option>
+                  <option value="challenging">
+                    {planTier === 'free'
+                      ? 'Anspruchsvoll (Relocation / Career Pro)'
+                      : 'Anspruchsvoll (direkt & kritisch)'}
+                  </option>
                 </select>
               </div>
             )}

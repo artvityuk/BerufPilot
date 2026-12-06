@@ -3,6 +3,7 @@ import express from 'express';
 import type { NextFunction, Request, Response } from 'express';
 import rateLimit from 'express-rate-limit';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -44,17 +45,52 @@ const liveAi = new GoogleGenAI({
   },
 });
 
-// Session & JWT auth configuration (reads process.env with ephemeral cryptographic fallback)
+// Session, JWT, Billing & Quota configuration (secrets strictly from process.env)
 const SESSION_SIGNING_KEY =
   process.env.SESSION_SIGNING_KEY?.trim() || crypto.randomBytes(32).toString('hex');
 const SUPABASE_JWT_SECRET = process.env.SUPABASE_JWT_SECRET?.trim() || '';
+const SUPABASE_URL = process.env.SUPABASE_URL?.trim() || '';
+const SUPABASE_SERVICE_ROLE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY?.trim() || '';
+const STRIPE_SECRET_KEY = process.env.STRIPE_SECRET_KEY?.trim() || '';
+const STRIPE_WEBHOOK_SECRET = process.env.STRIPE_WEBHOOK_SECRET?.trim() || '';
+const STRIPE_PRICE_RELOCATION = process.env.STRIPE_PRICE_RELOCATION?.trim() || '';
+const STRIPE_PRICE_CAREER_PRO = process.env.STRIPE_PRICE_CAREER_PRO?.trim() || '';
+
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
-const DEFAULT_ACTIVE_SECONDS = 30 * 60; // 30 minutes active practice quota per session
+const FREE_TRIAL_SECONDS = 4 * 60; // 4-minute starter screening call quota for anonymous free trials
 const MAX_LIVE_WS_DURATION_MS = 10 * 60 * 1000; // Hard 10-minute WebSocket cap
+
+type PlanTier = 'free' | 'relocation' | 'career_pro';
+
+const PLAN_PACKAGES: Record<
+  Exclude<PlanTier, 'free'>,
+  { seconds: number; amountCents: number; name: string; priceEnv: string }
+> = {
+  relocation: {
+    seconds: 3600, // 60 minutes
+    amountCents: 1499, // $14.99
+    name: 'BerufPilot Relocation Pass (60 Min.)',
+    priceEnv: STRIPE_PRICE_RELOCATION,
+  },
+  career_pro: {
+    seconds: 9000, // 150 minutes
+    amountCents: 2499, // $24.99
+    name: 'BerufPilot Career Pro (150 Min.)',
+    priceEnv: STRIPE_PRICE_CAREER_PRO,
+  },
+};
 
 interface SessionQuota {
   remainingSeconds: number;
+  planTier: PlanTier;
   expiresAt: number;
+  ipHash?: string;
+  isSupabaseUser?: boolean;
+}
+
+interface IpTrialRecord {
+  remainingSeconds: number;
+  resetAt: number;
 }
 
 interface StoredTranscriptTurn {
@@ -63,8 +99,176 @@ interface StoredTranscriptTurn {
   timestamp: number;
 }
 
+const DATA_DIR = path.resolve(__dirname, '.data');
+const QUOTA_FILE_PATH = path.resolve(DATA_DIR, 'quotas.json');
+
 const sessionQuotaStore = new Map<string, SessionQuota>();
+const ipTrialStore = new Map<string, IpTrialRecord>();
 const liveTranscriptStore = new Map<string, StoredTranscriptTurn[]>();
+const processedStripeEvents = new Set<string>();
+
+function loadPersistedQuotaStore() {
+  try {
+    if (!QUOTA_FILE_PATH.startsWith(DATA_DIR + path.sep)) return;
+    if (!fs.existsSync(QUOTA_FILE_PATH)) return;
+    const raw = fs.readFileSync(QUOTA_FILE_PATH, 'utf8');
+    const parsed = JSON.parse(raw) as {
+      sessions?: Record<string, SessionQuota>;
+      ipTrials?: Record<string, IpTrialRecord>;
+    };
+    const now = Date.now();
+    if (parsed.sessions) {
+      for (const [k, v] of Object.entries(parsed.sessions)) {
+        if (v && typeof v.remainingSeconds === 'number' && v.expiresAt > now) {
+          sessionQuotaStore.set(k, v);
+        }
+      }
+    }
+    if (parsed.ipTrials) {
+      for (const [k, v] of Object.entries(parsed.ipTrials)) {
+        if (v && typeof v.remainingSeconds === 'number' && v.resetAt > now) {
+          ipTrialStore.set(k, v);
+        }
+      }
+    }
+  } catch {
+    // ignore corrupt/unavailable local cache on boot
+  }
+}
+
+function savePersistedQuotaStore() {
+  try {
+    if (!QUOTA_FILE_PATH.startsWith(DATA_DIR + path.sep)) return;
+    if (!fs.existsSync(DATA_DIR)) {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+    }
+    const payload = {
+      sessions: Object.fromEntries(sessionQuotaStore),
+      ipTrials: Object.fromEntries(ipTrialStore),
+    };
+    fs.writeFileSync(QUOTA_FILE_PATH, JSON.stringify(payload), 'utf8');
+  } catch {
+    // ignore ephemeral read-only fs errors
+  }
+}
+
+loadPersistedQuotaStore();
+
+function getValidatedSupabaseBaseUrl(): string | null {
+  if (!SUPABASE_URL || !SUPABASE_SERVICE_ROLE_KEY) return null;
+  try {
+    const parsed = new URL(SUPABASE_URL);
+    if (parsed.protocol !== 'https:') return null;
+    return parsed.origin;
+  } catch {
+    return null;
+  }
+}
+
+async function fetchSupabaseProfileQuota(
+  userId: string
+): Promise<{ remainingSeconds: number; planTier: PlanTier } | null> {
+  const baseUrl = getValidatedSupabaseBaseUrl();
+  if (!baseUrl) return null;
+  try {
+    const url = `${baseUrl}/rest/v1/profiles?id=eq.${encodeURIComponent(userId)}&select=remaining_seconds,plan_tier`;
+    const res = await fetch(url, {
+      headers: {
+        apikey: SUPABASE_SERVICE_ROLE_KEY,
+        Authorization: `Bearer ${SUPABASE_SERVICE_ROLE_KEY}`,
+      },
+    });
+    if (!res.ok) return null;
+    const rows = (await res.json()) as Array<{
+      remaining_seconds?: number;
+      plan_tier?: PlanTier;
+    }>;
+    if (!Array.isArray(rows) || rows.length === 0) return null;
+    return {
+      remainingSeconds: Math.max(0, Number(rows[0].remaining_seconds ?? 0)),
+      planTier: rows[0].plan_tier ?? 'free',
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function upsertSupabaseProfileQuota(
+  userId: string,
+  remainingSeconds: number,
+  planTier: PlanTier
+): Promise<void> {
+  const baseUrl = getValidatedSupabaseBaseUrl();
+  if (!baseUrl) return;
+  try {
+    await fetch(`${baseUrl}/rest/v1/profiles?on_conflict=id`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        apikey: SUPABASE_SERVICE_ROLE_KEY,
+        Authorization: `Bearer ${SUPABASE_SERVICE_ROLE_KEY}`,
+        Prefer: 'resolution=merge-duplicates',
+      },
+      body: JSON.stringify({
+        id: userId,
+        remaining_seconds: Math.max(0, Math.floor(remainingSeconds)),
+        plan_tier: planTier,
+        updated_at: new Date().toISOString(),
+      }),
+    });
+  } catch {
+    // ignore transient network failures; memory/disk store stays consistent
+  }
+}
+
+function hashClientIp(ip: string | undefined): string {
+  const normalized = (ip || 'unknown').trim();
+  return crypto.createHmac('sha256', SESSION_SIGNING_KEY).update(normalized).digest('hex');
+}
+
+function deductSessionSeconds(sessionId: string, secondsToDeduct: number): SessionQuota | null {
+  const quota = sessionQuotaStore.get(sessionId);
+  if (!quota) return null;
+  const deducted = Math.max(0, Math.floor(secondsToDeduct));
+  if (deducted > 0) {
+    quota.remainingSeconds = Math.max(0, quota.remainingSeconds - deducted);
+    if (quota.ipHash && quota.planTier === 'free') {
+      const ipRec = ipTrialStore.get(quota.ipHash);
+      if (ipRec) {
+        ipRec.remainingSeconds = Math.min(ipRec.remainingSeconds, quota.remainingSeconds);
+      }
+    }
+    savePersistedQuotaStore();
+    if (quota.isSupabaseUser) {
+      void upsertSupabaseProfileQuota(sessionId, quota.remainingSeconds, quota.planTier);
+    }
+  }
+  return quota;
+}
+
+async function creditQuotaSeconds(
+  targetId: string,
+  addSeconds: number,
+  newTier: PlanTier
+): Promise<void> {
+  const existing = sessionQuotaStore.get(targetId);
+  const currentSec = existing ? existing.remainingSeconds : 0;
+  const nextSec = currentSec + addSeconds;
+  const resolvedTier: PlanTier =
+    existing?.planTier === 'career_pro' || newTier === 'career_pro'
+      ? 'career_pro'
+      : 'relocation';
+
+  sessionQuotaStore.set(targetId, {
+    remainingSeconds: nextSec,
+    planTier: resolvedTier,
+    expiresAt: Date.now() + SESSION_TTL_MS,
+    ipHash: existing?.ipHash,
+    isSupabaseUser: existing?.isSupabaseUser,
+  });
+  savePersistedQuotaStore();
+  await upsertSupabaseProfileQuota(targetId, nextSec, resolvedTier);
+}
 
 function pruneBoundedStores() {
   const now = Date.now();
@@ -72,6 +276,13 @@ function pruneBoundedStores() {
     for (const [k, v] of sessionQuotaStore) {
       if (v.expiresAt < now || sessionQuotaStore.size > 900) {
         sessionQuotaStore.delete(k);
+      }
+    }
+  }
+  if (ipTrialStore.size > 2000) {
+    for (const [k, v] of ipTrialStore) {
+      if (v.resetAt < now || ipTrialStore.size > 1500) {
+        ipTrialStore.delete(k);
       }
     }
   }
@@ -83,6 +294,9 @@ function pruneBoundedStores() {
       i += 1;
       if (i >= excess) break;
     }
+  }
+  if (processedStripeEvents.size > 2000) {
+    processedStripeEvents.clear();
   }
 }
 
@@ -108,7 +322,14 @@ function createSignedSessionToken(sessionId: string, expiresAt: number): string 
   return `${payload}.${sig}`;
 }
 
-function verifyToken(token: string): { sessionId: string; remainingSeconds: number } | null {
+async function verifyToken(
+  token: string
+): Promise<{
+  sessionId: string;
+  remainingSeconds: number;
+  planTier: PlanTier;
+  isSupabaseUser: boolean;
+} | null> {
   if (!token || typeof token !== 'string') return null;
   const parts = token.split('.');
 
@@ -137,16 +358,36 @@ function verifyToken(token: string): { sessionId: string; remainingSeconds: numb
       }
 
       const existing = sessionQuotaStore.get(claims.sub);
-      if (!existing) {
-        pruneBoundedStores();
-        const quota: SessionQuota = {
-          remainingSeconds: DEFAULT_ACTIVE_SECONDS,
-          expiresAt: Date.now() + SESSION_TTL_MS,
+      if (existing) {
+        return {
+          sessionId: claims.sub,
+          remainingSeconds: existing.remainingSeconds,
+          planTier: existing.planTier,
+          isSupabaseUser: true,
         };
-        sessionQuotaStore.set(claims.sub, quota);
-        return { sessionId: claims.sub, remainingSeconds: quota.remainingSeconds };
       }
-      return { sessionId: claims.sub, remainingSeconds: existing.remainingSeconds };
+
+      const remoteProfile = await fetchSupabaseProfileQuota(claims.sub);
+      const remainingSeconds = remoteProfile?.remainingSeconds ?? FREE_TRIAL_SECONDS;
+      const planTier = remoteProfile?.planTier ?? 'free';
+
+      pruneBoundedStores();
+      sessionQuotaStore.set(claims.sub, {
+        remainingSeconds,
+        planTier,
+        expiresAt: Date.now() + SESSION_TTL_MS,
+        isSupabaseUser: true,
+      });
+      if (!remoteProfile) {
+        void upsertSupabaseProfileQuota(claims.sub, remainingSeconds, planTier);
+      }
+      savePersistedQuotaStore();
+      return {
+        sessionId: claims.sub,
+        remainingSeconds,
+        planTier,
+        isSupabaseUser: true,
+      };
     } catch {
       return null;
     }
@@ -176,7 +417,12 @@ function verifyToken(token: string): { sessionId: string; remainingSeconds: numb
     if (!quota || quota.expiresAt < Date.now()) {
       return null;
     }
-    return { sessionId: payload.sid, remainingSeconds: quota.remainingSeconds };
+    return {
+      sessionId: payload.sid,
+      remainingSeconds: quota.remainingSeconds,
+      planTier: quota.planTier,
+      isSupabaseUser: Boolean(quota.isSupabaseUser),
+    };
   } catch {
     return null;
   }
@@ -201,30 +447,168 @@ interface AuthenticatedRequest extends Request {
   authSession?: {
     sessionId: string;
     remainingSeconds: number;
+    planTier: PlanTier;
+    isSupabaseUser: boolean;
   };
 }
 
-function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+async function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction) {
   const token = extractTokenFromHttpRequest(req);
   if (!token) {
     res.status(401).json({ error: 'Authentication token required.' });
     return;
   }
-  const verified = verifyToken(token);
+  const verified = await verifyToken(token);
   if (!verified) {
     res.status(401).json({ error: 'Invalid or expired session token.' });
     return;
   }
   if (verified.remainingSeconds <= 0) {
-    res.status(402).json({ error: 'Active conversation minutes exhausted for this session.' });
+    res.status(402).json({
+      error: 'Aktive Gesprächsminuten für diese Sitzung aufgebraucht.',
+      remainingSeconds: 0,
+      planTier: verified.planTier,
+    });
     return;
   }
   req.authSession = verified;
   next();
 }
 
+async function requireAuthAllowZeroQuota(
+  req: AuthenticatedRequest,
+  res: Response,
+  next: NextFunction
+) {
+  const token = extractTokenFromHttpRequest(req);
+  if (!token) {
+    res.status(401).json({ error: 'Authentication token required.' });
+    return;
+  }
+  const verified = await verifyToken(token);
+  if (!verified) {
+    res.status(401).json({ error: 'Invalid or expired session token.' });
+    return;
+  }
+  req.authSession = verified;
+  next();
+}
+
+function verifyStripeWebhookSignature(
+  rawBody: Buffer,
+  sigHeader: string | undefined,
+  secret: string
+): boolean {
+  if (!sigHeader || !secret) return false;
+  const parts = sigHeader.split(',').map((p) => p.trim());
+  let timestamp = '';
+  const signatures: string[] = [];
+
+  for (const part of parts) {
+    const [k, v] = part.split('=');
+    if (k === 't' && v) timestamp = v;
+    if (k === 'v1' && v) signatures.push(v);
+  }
+  if (!timestamp || signatures.length === 0) return false;
+
+  const tsNum = Number(timestamp);
+  if (!Number.isFinite(tsNum)) return false;
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (Math.abs(nowSec - tsNum) > 300) return false;
+
+  const signedPayload = `${timestamp}.${rawBody.toString('utf8')}`;
+  const expectedHex = crypto
+    .createHmac('sha256', secret)
+    .update(signedPayload)
+    .digest('hex');
+  const expectedBuf = Buffer.from(expectedHex, 'hex');
+
+  return signatures.some((sigHex) => {
+    if (!/^[0-9a-f]+$/i.test(sigHex)) return false;
+    const actualBuf = Buffer.from(sigHex, 'hex');
+    if (actualBuf.length !== expectedBuf.length) return false;
+    return crypto.timingSafeEqual(actualBuf, expectedBuf);
+  });
+}
+
 const app = express();
 app.set('trust proxy', 1);
+
+// Stripe Webhook MUST receive the raw unparsed JSON Buffer BEFORE express.json()
+app.post(
+  '/api/billing/webhook',
+  express.raw({ type: 'application/json' }),
+  async (req: Request, res: Response) => {
+    if (!STRIPE_WEBHOOK_SECRET) {
+      res.status(503).json({ error: 'Stripe webhook secret is not configured.' });
+      return;
+    }
+    const rawBody = req.body;
+    if (!Buffer.isBuffer(rawBody)) {
+      res.status(400).json({ error: 'Invalid raw webhook payload.' });
+      return;
+    }
+    const sigHeader = req.headers['stripe-signature'];
+    const isValid = verifyStripeWebhookSignature(
+      rawBody,
+      typeof sigHeader === 'string' ? sigHeader : undefined,
+      STRIPE_WEBHOOK_SECRET
+    );
+    if (!isValid) {
+      res.status(400).json({ error: 'Invalid Stripe webhook signature.' });
+      return;
+    }
+
+    try {
+      const event = JSON.parse(rawBody.toString('utf8')) as {
+        id?: string;
+        type?: string;
+        data?: {
+          object?: {
+            payment_status?: string;
+            client_reference_id?: string | null;
+            metadata?: {
+              planTier?: string;
+              sessionId?: string;
+              userId?: string;
+            };
+          };
+        };
+      };
+
+      if (event.id && processedStripeEvents.has(event.id)) {
+        res.json({ received: true, duplicate: true });
+        return;
+      }
+
+      if (event.type === 'checkout.session.completed') {
+        const sessionObj = event.data?.object;
+        const planTier = sessionObj?.metadata?.planTier as
+          | Exclude<PlanTier, 'free'>
+          | undefined;
+        const pkg = planTier ? PLAN_PACKAGES[planTier] : undefined;
+        const targetId =
+          sessionObj?.metadata?.userId ||
+          sessionObj?.client_reference_id ||
+          sessionObj?.metadata?.sessionId;
+
+        if (sessionObj?.payment_status !== 'unpaid' && pkg && targetId) {
+          await creditQuotaSeconds(targetId, pkg.seconds, planTier!);
+        }
+      }
+
+      if (event.id) {
+        pruneBoundedStores();
+        processedStripeEvents.add(event.id);
+      }
+
+      res.json({ received: true });
+    } catch {
+      res.status(400).json({ error: 'Malformed Stripe event payload.' });
+    }
+  }
+);
+
 app.use(express.json({ limit: '15mb' }));
 
 const apiGeneralLimiter = rateLimit({
@@ -243,31 +627,160 @@ const heavyAiLimiter = rateLimit({
   message: { error: 'AI generation rate limit reached. Please wait a moment.' },
 });
 
+// Strict IP rate limiter on anonymous session creation (max 3 per IP per 24h)
+const authSessionIpLimiter = rateLimit({
+  windowMs: 24 * 60 * 60 * 1000,
+  max: 3,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: {
+    error:
+      'Maximales kostenloses Tageslimit erreicht. Bitte melden Sie sich an oder laden Sie Gesprächsminuten auf.',
+  },
+});
+
 app.use('/api', apiGeneralLimiter);
 
-app.post('/api/auth/session', (_req: Request, res: Response) => {
+app.post('/api/auth/session', authSessionIpLimiter, (req: Request, res: Response) => {
   pruneBoundedStores();
+  const now = Date.now();
+  const ipHash = hashClientIp(req.ip);
+  let ipTrial = ipTrialStore.get(ipHash);
+  if (!ipTrial || ipTrial.resetAt < now) {
+    ipTrial = {
+      remainingSeconds: FREE_TRIAL_SECONDS,
+      resetAt: now + 24 * 60 * 60 * 1000,
+    };
+    ipTrialStore.set(ipHash, ipTrial);
+  }
+
   const sessionId = `bp_${crypto.randomBytes(16).toString('hex')}`;
-  const expiresAt = Date.now() + SESSION_TTL_MS;
+  const expiresAt = now + SESSION_TTL_MS;
+  const remainingSeconds = Math.max(0, ipTrial.remainingSeconds);
+
   sessionQuotaStore.set(sessionId, {
-    remainingSeconds: DEFAULT_ACTIVE_SECONDS,
+    remainingSeconds,
+    planTier: 'free',
     expiresAt,
+    ipHash,
+    isSupabaseUser: false,
   });
+  savePersistedQuotaStore();
+
   const token = createSignedSessionToken(sessionId, expiresAt);
   res.json({
     token,
     expiresAt,
-    remainingSeconds: DEFAULT_ACTIVE_SECONDS,
+    remainingSeconds,
+    planTier: 'free' as PlanTier,
   });
 });
 
-app.get('/api/auth/me', requireAuth, (req: AuthenticatedRequest, res: Response) => {
-  res.json({
-    authenticated: true,
-    sessionId: req.authSession!.sessionId,
-    remainingSeconds: req.authSession!.remainingSeconds,
-  });
-});
+app.get(
+  '/api/auth/me',
+  requireAuthAllowZeroQuota,
+  (req: AuthenticatedRequest, res: Response) => {
+    res.json({
+      authenticated: true,
+      sessionId: req.authSession!.sessionId,
+      remainingSeconds: req.authSession!.remainingSeconds,
+      planTier: req.authSession!.planTier,
+      isSupabaseUser: req.authSession!.isSupabaseUser,
+    });
+  }
+);
+
+app.post(
+  '/api/billing/checkout',
+  requireAuthAllowZeroQuota,
+  heavyAiLimiter,
+  async (req: AuthenticatedRequest, res: Response) => {
+    const { planTier } = (req.body || {}) as { planTier?: string };
+    if (planTier !== 'relocation' && planTier !== 'career_pro') {
+      res.status(400).json({ error: 'Ungültiger Tarif gewählt.' });
+      return;
+    }
+
+    if (!STRIPE_SECRET_KEY) {
+      res.status(503).json({
+        configured: false,
+        error:
+          'Stripe Checkout ist in dieser Vorschau noch nicht aktiviert (STRIPE_SECRET_KEY in Secrets setzen).',
+      });
+      return;
+    }
+
+    const pkg = PLAN_PACKAGES[planTier];
+    const authSession = req.authSession!;
+
+    // Derive redirect origin strictly from server APP_URL or validated request host
+    let safeOrigin = '';
+    const envAppUrl = process.env.APP_URL?.trim();
+    if (envAppUrl) {
+      try {
+        const parsed = new URL(envAppUrl);
+        if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+          safeOrigin = parsed.origin;
+        }
+      } catch {
+        safeOrigin = '';
+      }
+    }
+    if (!safeOrigin) {
+      const host = req.get('host') || 'localhost:3000';
+      const safeHost = /^[a-zA-Z0-9.:-]+$/.test(host) ? host : 'localhost:3000';
+      const proto = req.protocol === 'https' ? 'https' : 'http';
+      safeOrigin = `${proto}://${safeHost}`;
+    }
+
+    try {
+      const params = new URLSearchParams();
+      params.set('mode', 'payment');
+      params.set('success_url', `${safeOrigin}/?checkout=success&plan=${planTier}`);
+      params.set('cancel_url', `${safeOrigin}/?checkout=cancel`);
+      params.set('client_reference_id', authSession.sessionId);
+      params.set('metadata[planTier]', planTier);
+      params.set('metadata[sessionId]', authSession.sessionId);
+      if (authSession.isSupabaseUser) {
+        params.set('metadata[userId]', authSession.sessionId);
+      }
+
+      if (pkg.priceEnv) {
+        params.set('line_items[0][price]', pkg.priceEnv);
+        params.set('line_items[0][quantity]', '1');
+      } else {
+        params.set('line_items[0][price_data][currency]', 'usd');
+        params.set('line_items[0][price_data][unit_amount]', String(pkg.amountCents));
+        params.set('line_items[0][price_data][product_data][name]', pkg.name);
+        params.set('line_items[0][quantity]', '1');
+      }
+
+      const stripeRes = await fetch('https://api.stripe.com/v1/checkout/sessions', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${STRIPE_SECRET_KEY}`,
+          'Content-Type': 'application/x-www-form-urlencoded',
+        },
+        body: params.toString(),
+      });
+
+      const stripeJson = (await stripeRes.json()) as {
+        url?: string;
+        error?: { message?: string };
+      };
+      if (!stripeRes.ok || !stripeJson.url || !stripeJson.url.startsWith('https://')) {
+        res.status(502).json({
+          error: stripeJson.error?.message || 'Stripe Checkout-Sitzung fehlgeschlagen.',
+        });
+        return;
+      }
+
+      res.json({ checkoutUrl: stripeJson.url });
+    } catch {
+      res.status(502).json({ error: 'Verbindung zu Stripe fehlgeschlagen.' });
+    }
+  }
+);
 
 function formatApiError(err: unknown): { status: number; message: string } {
   const raw = err instanceof Error ? err.message : String(err);
@@ -758,7 +1271,8 @@ Include:
 2. grammarWordOrderNotes: 2 to 4 concrete grammar & syntax observations specifically analyzing Hauptsatz vs. Nebensatz verb placement, case endings (Dativ/Akkusativ), separable verbs, or preposition usage from the transcript.
 3. registerCheck: Check whether the candidate consistently stayed in "${scenario.register}" throughout the call. Set status to "konsequent" if clean, or "gemischt" if they slipped (e.g., switching between "Sie" and "du"). List any concrete flagged slips in flaggedSlips (empty array if none).
 4. fillerWordCheck: Detect English filler/hesitation words or slip-ups in the transcript (e.g., "um", "uh", "actually", "like", "you know", "so yeah", "I mean") and count how many times they appeared (count: integer). List detected expressions in detectedFillers (empty array if clean) and provide a practical tip suggesting natural German alternatives like "also", "eigentlich", "genau genommen".
-5. phrasingUpgrades: Up to 4 concrete side-by-side upgrades of actual sentences the learner said. Each item MUST reference a valid 0-based UserTurnIndex from the transcript as turnIndex, quote the learner's utterance as userSaid, provide an idiomatic native-German upgrade appropriate for this call as nativeUpgrade, and briefly explain why in German/English in explanation.`;
+5. phrasingUpgrades: Up to 4 concrete side-by-side upgrades of actual sentences the learner said. Each item MUST reference a valid 0-based UserTurnIndex from the transcript as turnIndex, quote the learner's utterance as userSaid, provide an idiomatic native-German upgrade appropriate for this call as nativeUpgrade, and briefly explain why in German/English in explanation.
+6. keyVocabularyLearned: 3 to 5 high-value German phrases or terms relevant to the learner's answers and mistakes (each with german, grammarHint such as "die / Pl." or "Verb + Akkusativ", english, and example sentence in German).`;
 
     const response = await ai.models.generateContent({
       model: 'gemini-4-hydrogen',
@@ -819,6 +1333,19 @@ Include:
                 required: ['turnIndex', 'userSaid', 'nativeUpgrade', 'explanation'],
               },
             },
+            keyVocabularyLearned: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  german: { type: Type.STRING },
+                  grammarHint: { type: Type.STRING },
+                  english: { type: Type.STRING },
+                  example: { type: Type.STRING },
+                },
+                required: ['german', 'grammarHint', 'english', 'example'],
+              },
+            },
           },
           required: [
             'summary',
@@ -831,6 +1358,7 @@ Include:
             'registerCheck',
             'fillerWordCheck',
             'phrasingUpgrades',
+            'keyVocabularyLearned',
           ],
         },
       },
@@ -983,15 +1511,21 @@ function setupLiveWebSocket(server: http.Server) {
       protocols.has('berufpilot-auth') ? 'berufpilot-auth' : false,
   });
 
-  server.on('upgrade', (request: AuthenticatedSocketRequest, socket, head) => {
+  server.on('upgrade', async (request: AuthenticatedSocketRequest, socket, head) => {
     const urlPath = (request.url ?? '').split('?')[0];
     if (urlPath !== '/api/live') return;
 
     const token = extractTokenFromHttpRequest(request);
-    const verified = token ? verifyToken(token) : null;
+    const verified = token ? await verifyToken(token) : null;
 
-    if (!verified || verified.remainingSeconds <= 0) {
+    if (!verified) {
       socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+
+    if (verified.remainingSeconds <= 0) {
+      socket.write('HTTP/1.1 402 Payment Required\r\nConnection: close\r\n\r\n');
       socket.destroy();
       return;
     }
@@ -1007,6 +1541,7 @@ function setupLiveWebSocket(server: http.Server) {
     const liveSessionId = `live_${crypto.randomBytes(12).toString('hex')}`;
     let liveSession: Awaited<ReturnType<typeof liveAi.live.connect>> | null = null;
     let isClosing = false;
+    let lastDeductedAt = Date.now();
 
     // Server-side transcript capture for authoritative post-call debrief
     const serverTranscript: StoredTranscriptTurn[] = [];
@@ -1043,16 +1578,26 @@ function setupLiveWebSocket(server: http.Server) {
       clientWs.close(1000, 'Session limit reached');
     }, MAX_LIVE_WS_DURATION_MS);
 
-    // Deduct active minutes every 15s while WebSocket is open
+    // Deduct elapsed seconds every 15s while WebSocket is open (prevents multi-tab bypasses)
     const quotaMeterInterval = setInterval(() => {
       if (!authSessionId) return;
-      const quota = sessionQuotaStore.get(authSessionId);
+      const now = Date.now();
+      const elapsedSec = Math.max(1, Math.round((now - lastDeductedAt) / 1000));
+      lastDeductedAt = now;
+      const quota = deductSessionSeconds(authSessionId, elapsedSec);
       if (!quota) return;
-      quota.remainingSeconds = Math.max(0, quota.remainingSeconds - 15);
+
+      safeSend({
+        type: 'quota',
+        remainingSeconds: quota.remainingSeconds,
+        planTier: quota.planTier,
+      });
+
       if (quota.remainingSeconds <= 0) {
         safeSend({
-          type: 'error',
+          type: 'quota_exhausted',
           error: 'Aktive Gesprächsminuten aufgebraucht.',
+          remainingSeconds: 0,
         });
         clientWs.close(1008, 'Active minutes exhausted');
       }
@@ -1063,6 +1608,15 @@ function setupLiveWebSocket(server: http.Server) {
       isClosing = true;
       clearTimeout(hardSessionTimer);
       clearInterval(quotaMeterInterval);
+
+      if (authSessionId) {
+        const unbilledSec = Math.max(0, Math.round((Date.now() - lastDeductedAt) / 1000));
+        lastDeductedAt = Date.now();
+        if (unbilledSec > 0) {
+          deductSessionSeconds(authSessionId, unbilledSec);
+        }
+      }
+
       flushServerTranscript();
       if (liveSession) {
         try {
@@ -1184,7 +1738,13 @@ ${interviewGuidance}`;
             },
           });
 
-          safeSend({ type: 'ready', liveSessionId });
+          const initialQuota = authSessionId ? sessionQuotaStore.get(authSessionId) : undefined;
+          safeSend({
+            type: 'ready',
+            liveSessionId,
+            remainingSeconds: initialQuota?.remainingSeconds,
+            planTier: initialQuota?.planTier ?? 'free',
+          });
 
           liveSession.sendRealtimeInput({
             text: isInterview
