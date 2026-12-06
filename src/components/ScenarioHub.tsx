@@ -1,11 +1,13 @@
 import { useState } from 'react';
-import { ArrowRight, Briefcase, Building2, ChevronDown, ChevronUp, FileText, MessageSquare, Plane, Stethoscope, TrainFront } from 'lucide-react';
-import type { CefrLevel, Scenario, ScenarioCategory } from '../types.ts';
+import { ArrowRight, Briefcase, Building2, ChevronDown, ChevronUp, FileText, MessageSquare, Plane, Sparkles, Stethoscope, TrainFront } from 'lucide-react';
+import type { CefrLevel, InterviewStrictness, Scenario, ScenarioCategory } from '../types.ts';
 
 interface ScenarioHubProps {
   scenarios: Scenario[];
   selectedLevel: CefrLevel;
   onSelectLevel: (level: CefrLevel) => void;
+  selectedStrictness: InterviewStrictness;
+  onSelectStrictness: (strictness: InterviewStrictness) => void;
   selectedCategory: 'Alle' | ScenarioCategory;
   onSelectCategory: (cat: 'Alle' | ScenarioCategory) => void;
   cvJobContext: string;
@@ -19,6 +21,12 @@ const LEVELS: Array<{ id: CefrLevel; hint: string }> = [
   { id: 'B1', hint: 'Selbstständig' },
   { id: 'B2', hint: 'Fließend & Beruf' },
   { id: 'C1', hint: 'Verhandlungssicher' },
+];
+
+const STRICTNESS_MODES: Array<{ id: InterviewStrictness; label: string; hint: string }> = [
+  { id: 'friendly', label: 'Entspannt', hint: 'Warm & geduldig' },
+  { id: 'standard', label: 'Standard', hint: 'Ausgewogen' },
+  { id: 'challenging', label: 'Anspruchsvoll', hint: 'Direkt & kritisch' },
 ];
 
 const CATEGORIES: Array<'Alle' | ScenarioCategory> = [
@@ -66,6 +74,8 @@ export function ScenarioHub({
   scenarios,
   selectedLevel,
   onSelectLevel,
+  selectedStrictness,
+  onSelectStrictness,
   selectedCategory,
   onSelectCategory,
   cvJobContext,
@@ -135,6 +145,39 @@ export function ScenarioHub({
                 })}
               </div>
             </div>
+            {isInterviewFocus && (
+              <div className="w-full lg:w-auto">
+                <div className="mb-1.5 flex items-center justify-between gap-4 text-xs text-slate-500">
+                  <span>Interviewer-Stil</span>
+                  <span className="text-slate-700">
+                    {STRICTNESS_MODES.find((m) => m.id === selectedStrictness)?.hint}
+                  </span>
+                </div>
+                <div
+                  role="group"
+                  aria-label="Interviewer-Stil"
+                  className="grid grid-cols-3 gap-1 rounded-lg bg-slate-100 p-1"
+                >
+                  {STRICTNESS_MODES.map((mode) => {
+                    const active = selectedStrictness === mode.id;
+                    return (
+                      <button
+                        key={mode.id}
+                        type="button"
+                        onClick={() => onSelectStrictness(mode.id)}
+                        className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                          active
+                            ? 'bg-white text-slate-950 shadow-xs'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        {mode.label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </div>
         </div>
 
@@ -167,23 +210,34 @@ export function ScenarioHub({
 
           <div className="flex flex-wrap items-center gap-4">
             {isInterviewFocus && (
-              <button
-                type="button"
-                onClick={() => setShowCvDrawer((v) => !v)}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:border-sky-300 hover:text-sky-800 transition-colors cursor-pointer"
-              >
-                <FileText className="h-3.5 w-3.5 text-sky-700" />
-                <span>
-                  {cvJobContext.trim()
-                    ? 'Lebenslauf / Stelle hinterlegt'
-                    : 'Lebenslauf / Stelle einfügen (optional)'}
-                </span>
-                {showCvDrawer ? (
-                  <ChevronUp className="h-3.5 w-3.5" />
-                ) : (
-                  <ChevronDown className="h-3.5 w-3.5" />
-                )}
-              </button>
+              <>
+                <button
+                  type="button"
+                  onClick={() => setShowCvDrawer((v) => !v)}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 hover:border-sky-300 hover:text-sky-800 transition-colors cursor-pointer"
+                >
+                  <FileText className="h-3.5 w-3.5 text-sky-700" />
+                  <span>
+                    {cvJobContext.trim()
+                      ? 'Lebenslauf / Stelle hinterlegt'
+                      : 'Lebenslauf / Stelle einfügen (optional)'}
+                  </span>
+                  {showCvDrawer ? (
+                    <ChevronUp className="h-3.5 w-3.5" />
+                  ) : (
+                    <ChevronDown className="h-3.5 w-3.5" />
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => onOpenCustomModal('interview')}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-sky-200 bg-sky-50 px-3 py-1.5 text-xs font-medium text-sky-800 hover:bg-sky-100 transition-colors cursor-pointer"
+                >
+                  <Sparkles className="h-3.5 w-3.5 text-sky-700" />
+                  <span>Aus Stellenanzeige generieren</span>
+                </button>
+              </>
             )}
 
             <button

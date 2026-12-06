@@ -1,11 +1,34 @@
 import { useState } from 'react';
-import { X } from 'lucide-react';
-import type { Scenario, ScenarioCategory } from '../types.ts';
+import { Loader2, Sparkles, X } from 'lucide-react';
+import type {
+  InterviewStrictness,
+  KeyPhrase,
+  Scenario,
+  ScenarioCategory,
+  ScenarioObjective,
+} from '../types.ts';
+import { authFetch } from '../utils/authClient.ts';
 
 interface CustomScenarioModalProps {
   initialPreset?: 'interview' | 'travel';
+  defaultStrictness?: InterviewStrictness;
   onClose: () => void;
   onCreate: (scenario: Scenario) => void;
+}
+
+interface PrepareInterviewResponse {
+  companyName: string;
+  callerBadge: string;
+  roleTitle: string;
+  location: string;
+  partnerName: string;
+  partnerRole: string;
+  topSkills: string[];
+  objectives: ScenarioObjective[];
+  briefing: string;
+  starterPhrases: KeyPhrase[];
+  strictness: InterviewStrictness;
+  register: 'Sie-Form' | 'Du-Form';
 }
 
 const TEMPLATES = [
@@ -61,6 +84,7 @@ const TEMPLATES = [
 
 export function CustomScenarioModal({
   initialPreset = 'interview',
+  defaultStrictness = 'standard',
   onClose,
   onCreate,
 }: CustomScenarioModalProps) {
@@ -72,11 +96,24 @@ export function CustomScenarioModal({
   const [register, setRegister] = useState<'Sie-Form' | 'Du-Form'>(
     defaultTemplate.register
   );
+  const [strictness, setStrictness] = useState<InterviewStrictness>(defaultStrictness);
   const [location, setLocation] = useState(defaultTemplate.location);
   const [partnerName, setPartnerName] = useState(defaultTemplate.partnerName);
   const [partnerRole, setPartnerRole] = useState(defaultTemplate.partnerRole);
   const [details, setDetails] = useState(defaultTemplate.details);
   const [cvJobContext, setCvJobContext] = useState('');
+
+  // Auto-parse job posting state
+  const [rawJobPosting, setRawJobPosting] = useState('');
+  const [isPreparing, setIsPreparing] = useState(false);
+  const [prepareError, setPrepareError] = useState<string | null>(null);
+  const [companyName, setCompanyName] = useState<string | undefined>(undefined);
+  const [callerBadge, setCallerBadge] = useState<string | undefined>(undefined);
+  const [topSkills, setTopSkills] = useState<string[]>([]);
+  const [extractedObjectives, setExtractedObjectives] = useState<ScenarioObjective[] | null>(
+    null
+  );
+  const [extractedStarters, setExtractedStarters] = useState<KeyPhrase[] | null>(null);
 
   const applyTemplate = (tpl: (typeof TEMPLATES)[number]) => {
     setTitle(tpl.title);
@@ -86,6 +123,65 @@ export function CustomScenarioModal({
     setPartnerName(tpl.partnerName);
     setPartnerRole(tpl.partnerRole);
     setDetails(tpl.details);
+    setCompanyName(undefined);
+    setCallerBadge(undefined);
+    setTopSkills([]);
+    setExtractedObjectives(null);
+    setExtractedStarters(null);
+  };
+
+  const handlePrepareFromPosting = async () => {
+    const cleaned = rawJobPosting.trim();
+    if (cleaned.length < 20) {
+      setPrepareError('Bitte fügen Sie mindestens 20 Zeichen der Stellenanzeige ein.');
+      return;
+    }
+
+    setPrepareError(null);
+    setIsPreparing(true);
+    try {
+      const res = await authFetch('/api/prepare-interview', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          rawJobPosting: cleaned,
+          rawCv: cvJobContext.trim(),
+          register,
+          strictness,
+        }),
+      });
+      const data = (await res.json()) as PrepareInterviewResponse & { error?: string };
+      if (!res.ok) {
+        throw new Error(data.error || 'Stellenanzeige konnte nicht analysiert werden.');
+      }
+
+      setCategory('Beruf & Interview');
+      setTitle(data.roleTitle || title);
+      setLocation(data.location || location);
+      setPartnerName(data.partnerName || partnerName);
+      setPartnerRole(data.partnerRole || partnerRole);
+      setDetails(data.briefing || details);
+      setCompanyName(data.companyName);
+      setCallerBadge(data.callerBadge);
+      setTopSkills(Array.isArray(data.topSkills) ? data.topSkills.slice(0, 3) : []);
+      if (Array.isArray(data.objectives) && data.objectives.length > 0) {
+        setExtractedObjectives(data.objectives.slice(0, 3));
+      }
+      if (Array.isArray(data.starterPhrases) && data.starterPhrases.length > 0) {
+        setExtractedStarters(data.starterPhrases.slice(0, 3));
+      }
+      if (!cvJobContext.trim()) {
+        setCvJobContext(
+          `Unternehmen: ${data.companyName}\nRolle: ${data.roleTitle}\nSchlüsselkompetenzen: ${(data.topSkills || []).join(', ')}`
+        );
+      }
+    } catch (err) {
+      setPrepareError(
+        err instanceof Error ? err.message : 'Analyse der Stellenanzeige fehlgeschlagen.'
+      );
+    } finally {
+      setIsPreparing(false);
+    }
   };
 
   const handleSubmit = (e: React.FormEvent) => {
@@ -99,6 +195,7 @@ export function CustomScenarioModal({
       category,
       recommendedLevels: 'A2–C1',
       register,
+      strictness: category === 'Beruf & Interview' ? strictness : 'standard',
       location: location.trim() || 'Deutschland',
       partnerName: partnerName.trim() || 'Gesprächspartner/in',
       partnerRole: partnerRole.trim() || 'Ansprechperson',
@@ -131,28 +228,37 @@ export function CustomScenarioModal({
       briefing: details.trim(),
       customContext: details.trim(),
       cvJobContext: cvJobContext.trim() || undefined,
+      companyName: companyName?.trim() || undefined,
+      callerBadge: callerBadge?.trim() || undefined,
+      topSkills: topSkills.length > 0 ? topSkills : undefined,
       isCustom: true,
-      objectives: [
-        { id: 'custom-1', label: 'Das Anliegen klar und im passenden Register erklären' },
-        { id: 'custom-2', label: 'Auf Rückfragen präzise und natürlich reagieren' },
-        { id: 'custom-3', label: 'Eine konkrete Lösung oder Vereinbarung erreichen' },
-      ],
-      starterPhrases: [
-        {
-          german:
-            register === 'Sie-Form'
-              ? 'Ja, ich kann Sie gut hören und sehen — vielen Dank für die Einladung.'
-              : 'Ja, ich hör und seh dich gut — danke für die Einladung!',
-          english: 'Yes, I can hear and see you clearly — thank you for the invitation.',
-        },
-        {
-          german:
-            register === 'Sie-Form'
-              ? 'In meiner letzten Position war ich hauptsächlich verantwortlich für...'
-              : 'In meinem letzten Projekt war ich verantwortlich für...',
-          english: 'In my last role/project I was mainly responsible for...',
-        },
-      ],
+      objectives:
+        extractedObjectives && extractedObjectives.length > 0
+          ? extractedObjectives
+          : [
+              { id: 'custom-1', label: 'Das Anliegen klar und im passenden Register erklären' },
+              { id: 'custom-2', label: 'Auf Rückfragen präzise und natürlich reagieren' },
+              { id: 'custom-3', label: 'Eine konkrete Lösung oder Vereinbarung erreichen' },
+            ],
+      starterPhrases:
+        extractedStarters && extractedStarters.length > 0
+          ? extractedStarters
+          : [
+              {
+                german:
+                  register === 'Sie-Form'
+                    ? 'Ja, ich kann Sie gut hören und sehen — vielen Dank für die Einladung.'
+                    : 'Ja, ich hör und seh dich gut — danke für die Einladung!',
+                english: 'Yes, I can hear and see you clearly — thank you for the invitation.',
+              },
+              {
+                german:
+                  register === 'Sie-Form'
+                    ? 'In meiner letzten Position war ich hauptsächlich verantwortlich für...'
+                    : 'In meinem letzten Projekt war ich verantwortlich für...',
+                english: 'In my last role/project I was mainly responsible for...',
+              },
+            ],
     };
 
     onCreate(customScenario);
@@ -175,7 +281,7 @@ export function CustomScenarioModal({
               Eigenes Interview oder Szenario festlegen
             </h2>
             <p className="mt-1 text-sm text-slate-600">
-              Wählen Sie eine Vorlage oder tragen Sie Ihre Zielposition, Branche und Schwerpunkte ein.
+              Fügen Sie eine echte Stellenanzeige ein oder wählen Sie eine Vorlage mit passendem Gesprächsstil.
             </p>
           </div>
           <button
@@ -203,6 +309,57 @@ export function CustomScenarioModal({
             ))}
           </div>
         </div>
+
+        {category === 'Beruf & Interview' && (
+          <div className="mt-5 rounded-xl border border-sky-200 bg-sky-50/50 p-4">
+            <div className="flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-sky-950">
+                <Sparkles className="h-3.5 w-3.5 text-sky-700" />
+                <span>Aus Stellenanzeige &amp; Lebenslauf automatisch vorbereiten</span>
+              </span>
+              {callerBadge && (
+                <span className="rounded bg-white px-2 py-0.5 text-[11px] font-medium text-sky-800 border border-sky-200">
+                  {callerBadge}
+                </span>
+              )}
+            </div>
+            <textarea
+              rows={3}
+              value={rawJobPosting}
+              onChange={(e) => setRawJobPosting(e.target.value)}
+              placeholder="Fügen Sie hier die gesamte Stellenanzeige ein (z. B. Firmenname, Aufgaben, Anforderungen)… Zielunternehmen, 3 Kernkompetenzen und 3 Interviewziele werden automatisch erkannt."
+              className="mt-2.5 w-full rounded-lg border border-sky-200 bg-white px-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 focus:border-sky-700 focus:outline-none"
+            />
+            {prepareError && (
+              <p className="mt-1.5 text-xs text-rose-700">{prepareError}</p>
+            )}
+            <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap gap-1.5">
+                {topSkills.map((skill, idx) => (
+                  <span
+                    key={idx}
+                    className="rounded border border-sky-200 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-700"
+                  >
+                    {skill}
+                  </span>
+                ))}
+              </div>
+              <button
+                type="button"
+                onClick={handlePrepareFromPosting}
+                disabled={isPreparing || rawJobPosting.trim().length < 20}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-sky-700 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-sky-800 disabled:opacity-45 cursor-pointer"
+              >
+                {isPreparing ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Sparkles className="h-3.5 w-3.5" />
+                )}
+                <span>{isPreparing ? 'Analysiere…' : 'Interview-Setup erstellen'}</span>
+              </button>
+            </div>
+          </div>
+        )}
 
         <form onSubmit={handleSubmit} className="mt-5 space-y-4">
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
@@ -256,9 +413,9 @@ export function CustomScenarioModal({
                 onChange={(e) => setCategory(e.target.value as ScenarioCategory)}
                 className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-sky-700 focus:outline-none"
               >
-                <option value="Beruf & Interview">Beruf & Interview</option>
-                <option value="Alltag & Reisen">Alltag & Reisen</option>
-                <option value="Behörden & Alltag">Behörden & Alltag</option>
+                <option value="Beruf & Interview">Beruf &amp; Interview</option>
+                <option value="Alltag & Reisen">Alltag &amp; Reisen</option>
+                <option value="Behörden & Alltag">Behörden &amp; Alltag</option>
               </select>
             </div>
 
@@ -297,21 +454,44 @@ export function CustomScenarioModal({
             </div>
           </div>
 
-          <div>
-            <label
-              htmlFor="custom-role"
-              className="block text-xs font-medium text-slate-700"
-            >
-              Rolle des Interviewers / Gegenübers
-            </label>
-            <input
-              id="custom-role"
-              type="text"
-              value={partnerRole}
-              onChange={(e) => setPartnerRole(e.target.value)}
-              className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-sky-700 focus:outline-none"
-              placeholder="z. B. Personalreferentin / Abteilungsleiter"
-            />
+          <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+            <div>
+              <label
+                htmlFor="custom-role"
+                className="block text-xs font-medium text-slate-700"
+              >
+                Rolle des Interviewers / Gegenübers
+              </label>
+              <input
+                id="custom-role"
+                type="text"
+                value={partnerRole}
+                onChange={(e) => setPartnerRole(e.target.value)}
+                className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-sky-700 focus:outline-none"
+                placeholder="z. B. Personalreferentin / Abteilungsleiter"
+              />
+            </div>
+
+            {category === 'Beruf & Interview' && (
+              <div>
+                <label
+                  htmlFor="custom-strictness"
+                  className="block text-xs font-medium text-slate-700"
+                >
+                  Interviewer-Stil
+                </label>
+                <select
+                  id="custom-strictness"
+                  value={strictness}
+                  onChange={(e) => setStrictness(e.target.value as InterviewStrictness)}
+                  className="mt-1 w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 focus:border-sky-700 focus:outline-none"
+                >
+                  <option value="friendly">Entspannt (warm &amp; geduldig)</option>
+                  <option value="standard">Standard (strukturiert)</option>
+                  <option value="challenging">Anspruchsvoll (direkt &amp; kritisch)</option>
+                </select>
+              </div>
+            )}
           </div>
 
           <div>
@@ -338,7 +518,7 @@ export function CustomScenarioModal({
                 htmlFor="custom-cv-context"
                 className="block text-xs font-medium text-slate-700"
               >
-                Lebenslauf oder Stellenanzeige (optional)
+                Lebenslauf oder Stichpunkte (optional)
               </label>
               <textarea
                 id="custom-cv-context"
@@ -346,7 +526,7 @@ export function CustomScenarioModal({
                 value={cvJobContext}
                 onChange={(e) => setCvJobContext(e.target.value)}
                 className="mt-1 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 focus:border-sky-700 focus:outline-none"
-                placeholder="Fügen Sie Stichpunkte aus Ihrem Lebenslauf oder der Stellenanzeige ein (für maßgeschneiderte Rückfragen &amp; Notiz-Vokabular im Gespräch)…"
+                placeholder="Fügen Sie Stichpunkte aus Ihrem Lebenslauf oder Projektbeispiele ein (für maßgeschneiderte Rückfragen &amp; Notiz-Vokabular im Gespräch)…"
               />
             </div>
           )}

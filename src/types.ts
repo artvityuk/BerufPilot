@@ -1,5 +1,7 @@
 export type CefrLevel = 'A2' | 'B1' | 'B2' | 'C1';
 
+export type InterviewStrictness = 'friendly' | 'standard' | 'challenging';
+
 export type ScenarioCategory =
   | 'Alltag & Reisen'
   | 'Beruf & Interview'
@@ -46,6 +48,10 @@ export interface Scenario {
   isCustom?: boolean;
   customContext?: string;
   cvJobContext?: string;
+  strictness?: InterviewStrictness;
+  companyName?: string;
+  callerBadge?: string;
+  topSkills?: string[];
 }
 
 export interface SuggestedReply {
@@ -129,6 +135,7 @@ export interface SessionEvaluation {
   registerCheck?: RegisterCheck;
   fillerWordCheck?: FillerWordCheck;
   phrasingUpgrades?: PhrasingUpgrade[];
+  grammarWordOrderNotes?: string[];
 }
 
 export interface SavedSession {

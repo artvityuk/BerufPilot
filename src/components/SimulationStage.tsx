@@ -1,13 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
 import {
-  AlertCircle,
+  AlertTriangle,
   ArrowLeft,
   Bookmark,
   BookmarkCheck,
   CheckCircle2,
   Circle,
   ClipboardCheck,
-  Info,
   Lightbulb,
   Loader2,
   Mic,
@@ -23,9 +22,11 @@ import type {
   Scenario,
   SessionEvaluation,
   SuggestedReply,
+  TeleprompterHints,
   VocabItem,
 } from '../types.ts';
 import { blobToBase64, playGermanTts, stopActiveAudio } from '../utils/audio.ts';
+import { authFetch } from '../utils/authClient.ts';
 
 interface SimulationStageProps {
   scenario: Scenario;
@@ -40,31 +41,6 @@ interface SimulationStageProps {
 
 const UMLAUTS = ['ä', 'ö', 'ü', 'ß', 'Ä', 'Ö', 'Ü'];
 
-function VerdictBadge({ verdict, label }: { verdict: 'perfekt' | 'gut' | 'korrektur'; label: string }) {
-  if (verdict === 'perfekt') {
-    return (
-      <span className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-700">
-        <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
-        <span>{label}</span>
-      </span>
-    );
-  }
-  if (verdict === 'gut') {
-    return (
-      <span className="inline-flex items-center gap-1.5 text-xs font-medium text-sky-700">
-        <Info className="h-3.5 w-3.5 shrink-0" />
-        <span>{label}</span>
-      </span>
-    );
-  }
-  return (
-    <span className="inline-flex items-center gap-1.5 text-xs font-medium text-amber-700">
-      <AlertCircle className="h-3.5 w-3.5 shrink-0" />
-      <span>{label}</span>
-    </span>
-  );
-}
-
 export function SimulationStage({
   scenario,
   level,
@@ -78,9 +54,12 @@ export function SimulationStage({
   const [sessionId] = useState(() => `session-${Date.now()}`);
   const [turns, setTurns] = useState<ChatTurn[]>([]);
   const [completedObjectiveIds, setCompletedObjectiveIds] = useState<string[]>([]);
-  const [suggestedReplies, setSuggestedReplies] = useState<SuggestedReply[]>([]);
+  const [suggestedReplies, setSuggestedReplies] = useState<SuggestedReply[]>(() =>
+    scenario.starterPhrases.slice(0, 3)
+  );
   const [sessionVocab, setSessionVocab] = useState<VocabItem[]>([]);
-  const [selectedTurnId, setSelectedTurnId] = useState<string | null>(null);
+  const [isLoadingHints, setIsLoadingHints] = useState(false);
+  const [lastHintPartnerTurnId, setLastHintPartnerTurnId] = useState<string | null>(null);
 
   const [input, setInput] = useState('');
   const [showTranslations, setShowTranslations] = useState(true);
@@ -112,14 +91,15 @@ export function SimulationStage({
     setErrorMsg(null);
     setTurns([]);
     setCompletedObjectiveIds([]);
-    setSuggestedReplies([]);
+    setSuggestedReplies(scenario.starterPhrases.slice(0, 3));
     setSessionVocab([]);
-    setSelectedTurnId(null);
+    setLastHintPartnerTurnId(null);
+    setShowHints(false);
     setEvaluation(null);
     setDeckTab('coach');
 
     try {
-      const res = await fetch('/api/simulate/start', {
+      const res = await authFetch('/api/simulate/start', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ scenario, level: targetLevel }),
@@ -138,17 +118,7 @@ export function SimulationStage({
         timestamp: Date.now(),
       };
 
-      const mappedVocab: VocabItem[] = (data.vocabularyItems || []).map(
-        (v: Omit<VocabItem, 'id' | 'scenarioTitle'>, idx: number) => ({
-          ...v,
-          id: `v-start-${Date.now()}-${idx}`,
-          scenarioTitle: scenario.title,
-        })
-      );
-
       setTurns([initialTurn]);
-      setSuggestedReplies(data.suggestedReplies || []);
-      setSessionVocab(mappedVocab);
 
       if (autoPlayAudio) {
         handlePlayAudio(initialTurn.id, initialTurn.german);
@@ -249,7 +219,7 @@ export function SimulationStage({
         setIsTranscribing(true);
         try {
           const audioBase64 = await blobToBase64(blob);
-          const res = await fetch('/api/transcribe', {
+          const res = await authFetch('/api/transcribe', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ audioBase64, mimeType }),
@@ -299,7 +269,7 @@ export function SimulationStage({
     setIsSending(true);
 
     try {
-      const res = await fetch('/api/simulate/turn', {
+      const res = await authFetch('/api/simulate/turn', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -324,45 +294,10 @@ export function SimulationStage({
         timestamp: Date.now(),
       };
 
-      const newVocab: VocabItem[] = (data.vocabularyItems || []).map(
-        (v: Omit<VocabItem, 'id' | 'scenarioTitle'>, idx: number) => ({
-          ...v,
-          id: `v-${Date.now()}-${idx}`,
-          scenarioTitle: scenario.title,
-        })
-      );
-
-      setTurns((prev) => {
-        const updated = prev.map((t) =>
-          t.id === userTurnId
-            ? {
-                ...t,
-                coaching: {
-                  ...data.coaching,
-                  originalGerman: textToSend,
-                },
-              }
-            : t
-        );
-        return [...updated, partnerTurn];
-      });
-
-      setSelectedTurnId(userTurnId);
-      setDeckTab('coach');
+      setTurns((prev) => [...prev, partnerTurn]);
 
       if (Array.isArray(data.completedObjectiveIds)) {
         setCompletedObjectiveIds(data.completedObjectiveIds);
-      }
-      if (Array.isArray(data.suggestedReplies)) {
-        setSuggestedReplies(data.suggestedReplies);
-      }
-
-      if (newVocab.length > 0) {
-        setSessionVocab((prev) => {
-          const seen = new Set(prev.map((x) => x.german.toLowerCase()));
-          const uniqueNew = newVocab.filter((x) => !seen.has(x.german.toLowerCase()));
-          return [...uniqueNew, ...prev];
-        });
       }
 
       if (autoPlayAudio) {
@@ -375,6 +310,69 @@ export function SimulationStage({
     }
   };
 
+  const handleToggleHints = async () => {
+    if (showHints) {
+      setShowHints(false);
+      return;
+    }
+    setShowHints(true);
+
+    const partnerTurns = turns.filter((t) => t.role === 'partner');
+    const latestPartner = partnerTurns[partnerTurns.length - 1];
+    if (!latestPartner || latestPartner.id === lastHintPartnerTurnId) {
+      return;
+    }
+
+    setIsLoadingHints(true);
+    try {
+      const res = await authFetch('/api/simulate/hint', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          scenario: {
+            title: scenario.title,
+            category: scenario.category,
+            partnerName: scenario.partnerName,
+            partnerRole: scenario.partnerRole,
+            register: scenario.register,
+            briefing: scenario.briefing,
+            customContext: scenario.customContext,
+            cvJobContext: scenario.cvJobContext,
+          },
+          level,
+          lastPartnerUtterance: latestPartner.german,
+          recentHistory: turns.slice(-6).map((t) => ({ role: t.role, german: t.german })),
+        }),
+      });
+      if (!res.ok) return;
+      const data = (await res.json()) as TeleprompterHints;
+      setLastHintPartnerTurnId(latestPartner.id);
+      if (Array.isArray(data.starterPhrases) && data.starterPhrases.length > 0) {
+        setSuggestedReplies(data.starterPhrases.slice(0, 3));
+      }
+      if (Array.isArray(data.keyVocabulary) && data.keyVocabulary.length > 0) {
+        const exampleLine = data.starterPhrases?.[0]?.german || latestPartner.german;
+        const mapped: VocabItem[] = data.keyVocabulary.map((v, idx) => ({
+          id: `v-hint-${Date.now()}-${idx}`,
+          german: v.german,
+          grammarHint: v.hint,
+          english: v.english,
+          example: exampleLine,
+          scenarioTitle: scenario.title,
+        }));
+        setSessionVocab((prev) => {
+          const seen = new Set(prev.map((x) => x.german.toLowerCase()));
+          const uniqueNew = mapped.filter((x) => !seen.has(x.german.toLowerCase()));
+          return [...uniqueNew, ...prev];
+        });
+      }
+    } catch {
+      // keep fallback starter phrases on error
+    } finally {
+      setIsLoadingHints(false);
+    }
+  };
+
   const handleEvaluate = async () => {
     const userTurnsCount = turns.filter((t) => t.role === 'user').length;
     if (userTurnsCount === 0 || isEvaluating) return;
@@ -382,7 +380,7 @@ export function SimulationStage({
     setIsEvaluating(true);
     setErrorMsg(null);
     try {
-      const res = await fetch('/api/simulate/evaluate', {
+      const res = await authFetch('/api/simulate/debrief', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -419,10 +417,6 @@ export function SimulationStage({
       setIsEvaluating(false);
     }
   };
-
-  const userTurns = turns.filter((t) => t.role === 'user' && t.coaching);
-  const activeCoachingTurn =
-    userTurns.find((t) => t.id === selectedTurnId) ?? userTurns[userTurns.length - 1] ?? null;
 
   const isVocabSaved = (german: string) =>
     savedVocab.some((v) => v.german.trim().toLowerCase() === german.trim().toLowerCase());
@@ -621,34 +615,12 @@ export function SimulationStage({
                 );
               }
 
-              const isSelected = activeCoachingTurn?.id === turn.id;
               return (
                 <div key={turn.id} className="flex flex-col items-end">
                   <div className="mb-1 text-xs text-slate-500">Sie</div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (turn.coaching) {
-                        setSelectedTurnId(turn.id);
-                        setDeckTab('coach');
-                      }
-                    }}
-                    className={`max-w-[86%] rounded-xl px-4 py-3 text-left transition-colors cursor-pointer ${
-                      isSelected
-                        ? 'bg-sky-700 text-white ring-2 ring-sky-700 ring-offset-2'
-                        : 'bg-sky-700 text-white hover:bg-sky-800'
-                    }`}
-                  >
+                  <div className="max-w-[86%] rounded-xl bg-sky-700 px-4 py-3 text-left text-white">
                     <p className="text-[15px] leading-relaxed">{turn.german}</p>
-                  </button>
-                  {turn.coaching && (
-                    <div className="mt-1.5">
-                      <VerdictBadge
-                        verdict={turn.coaching.verdict}
-                        label={turn.coaching.verdictLabel}
-                      />
-                    </div>
-                  )}
+                  </div>
                 </div>
               );
             })}
@@ -656,7 +628,7 @@ export function SimulationStage({
             {isSending && (
               <div className="flex items-center gap-2.5 text-xs text-slate-500">
                 <Loader2 className="h-3.5 w-3.5 animate-spin text-sky-700" />
-                <span>{scenario.partnerName} antwortet &amp; Sprachcoach prüft…</span>
+                <span>{scenario.partnerName} antwortet…</span>
               </div>
             )}
 
@@ -680,10 +652,13 @@ export function SimulationStage({
             </div>
           )}
 
-          {showHints && suggestedReplies.length > 0 && (
+          {showHints && (
             <div className="border-t border-slate-200 bg-slate-50 px-5 py-3">
               <div className="mb-2 flex items-center justify-between text-xs font-medium text-slate-700">
-                <span>Antworthilfe (klicken zum Übernehmen)</span>
+                <span className="inline-flex items-center gap-1.5">
+                  <span>Antworthilfe (klicken zum Übernehmen)</span>
+                  {isLoadingHints && <Loader2 className="h-3 w-3 animate-spin text-sky-700" />}
+                </span>
                 <button
                   type="button"
                   onClick={() => setShowHints(false)}
@@ -730,11 +705,15 @@ export function SimulationStage({
 
               <button
                 type="button"
-                onClick={() => setShowHints((v) => !v)}
-                disabled={suggestedReplies.length === 0}
+                onClick={handleToggleHints}
+                disabled={turns.length === 0 || isLoadingHints}
                 className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium text-sky-700 hover:bg-sky-50 disabled:opacity-40 cursor-pointer"
               >
-                <Lightbulb className="h-3.5 w-3.5" />
+                {isLoadingHints ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Lightbulb className="h-3.5 w-3.5" />
+                )}
                 <span>{showHints ? 'Hilfe schließen' : 'Antworthilfe'}</span>
               </button>
             </div>
@@ -839,107 +818,65 @@ export function SimulationStage({
 
           <div className="p-5 max-h-[680px] overflow-y-auto">
             {deckTab === 'coach' && (
-              <div>
-                {!activeCoachingTurn ? (
-                  <div>
-                    <h2 className="font-display text-base font-semibold text-slate-950">
-                      Ausgangslage
-                    </h2>
-                    <p className="mt-2 text-sm leading-relaxed text-slate-600">
-                      {scenario.briefing}
-                    </p>
+              <div className="space-y-5">
+                <div>
+                  <h2 className="font-display text-base font-semibold text-slate-950">
+                    Ausgangslage
+                  </h2>
+                  <p className="mt-2 text-sm leading-relaxed text-slate-600">
+                    {scenario.briefing}
+                  </p>
+                </div>
 
-                    <div className="mt-5 border-t border-slate-200 pt-4">
-                      <h3 className="text-xs font-medium text-slate-700">
-                        Nützliche Einstiegs-Redemittel
-                      </h3>
-                      <div className="mt-3 space-y-2.5">
-                        {scenario.starterPhrases.map((phrase, idx) => (
-                          <button
-                            key={idx}
-                            type="button"
-                            onClick={() => {
-                              setInput(phrase.german);
-                              textareaRef.current?.focus();
-                            }}
-                            className="block w-full rounded-lg border border-slate-200 bg-slate-50/60 p-3 text-left hover:border-sky-300 hover:bg-sky-50/40 transition-colors cursor-pointer"
-                          >
-                            <p className="text-xs font-medium text-slate-900">
-                              {phrase.german}
-                            </p>
-                            <p className="mt-1 text-[11px] text-slate-500">
-                              {phrase.english}
-                            </p>
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  </div>
-                ) : (
-                  <div className="space-y-5">
-                    <div className="flex items-center justify-between gap-2">
-                      <VerdictBadge
-                        verdict={activeCoachingTurn.coaching!.verdict}
-                        label={activeCoachingTurn.coaching!.verdictLabel}
-                      />
-                      <span className="font-mono text-[11px] text-slate-400 tabular-nums">
-                        Zug {userTurns.findIndex((t) => t.id === activeCoachingTurn.id) + 1} von{' '}
-                        {userTurns.length}
-                      </span>
-                    </div>
-
-                    <div>
-                      <span className="text-xs font-medium text-slate-500">
-                        Ihre Eingabe
-                      </span>
-                      <p className="mt-1 text-sm text-slate-700">
-                        {activeCoachingTurn.coaching!.originalGerman}
-                      </p>
-                    </div>
-
-                    <div className="border-t border-slate-100 pt-4">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-xs font-medium text-slate-500">
-                          Natürliche / Korrigierte Version
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            handlePlayAudio(
-                              `corr-${activeCoachingTurn.id}`,
-                              activeCoachingTurn.coaching!.correctedGerman
-                            )
-                          }
-                          className="inline-flex items-center gap-1 text-xs font-medium text-sky-700 hover:text-sky-800 cursor-pointer"
+                {scenario.topSkills && scenario.topSkills.length > 0 && (
+                  <div className="border-t border-slate-200 pt-4">
+                    <h3 className="text-xs font-medium text-slate-700">
+                      Schlüsselkompetenzen
+                    </h3>
+                    <div className="mt-2 flex flex-wrap gap-1.5">
+                      {scenario.topSkills.map((skill, idx) => (
+                        <span
+                          key={idx}
+                          className="rounded border border-slate-200 bg-slate-50 px-2 py-0.5 text-[11px] font-medium text-slate-700"
                         >
-                          <Volume2 className="h-3.5 w-3.5" />
-                          <span>Anhören</span>
-                        </button>
-                      </div>
-                      <p className="mt-1.5 text-[15px] font-medium text-slate-950 leading-relaxed">
-                        {activeCoachingTurn.coaching!.correctedGerman}
-                      </p>
-                    </div>
-
-                    <div className="border-t border-slate-100 pt-4">
-                      <span className="text-xs font-medium text-slate-700">
-                        Grammatik &amp; Satzbau
-                      </span>
-                      <p className="mt-1 text-sm leading-relaxed text-slate-600">
-                        {activeCoachingTurn.coaching!.grammarNote}
-                      </p>
-                    </div>
-
-                    <div className="border-t border-slate-100 pt-4">
-                      <span className="text-xs font-medium text-slate-700">
-                        Register &amp; Ton ({scenario.register})
-                      </span>
-                      <p className="mt-1 text-sm leading-relaxed text-slate-600">
-                        {activeCoachingTurn.coaching!.registerNote}
-                      </p>
+                          {skill}
+                        </span>
+                      ))}
                     </div>
                   </div>
                 )}
+
+                <div className="border-t border-slate-200 pt-4">
+                  <h3 className="text-xs font-medium text-slate-700">
+                    Aktuelle Redemittel &amp; Einstieg
+                  </h3>
+                  <div className="mt-3 space-y-2.5">
+                    {(suggestedReplies.length > 0 ? suggestedReplies : scenario.starterPhrases).map(
+                      (phrase, idx) => (
+                        <button
+                          key={idx}
+                          type="button"
+                          onClick={() => {
+                            setInput(phrase.german);
+                            textareaRef.current?.focus();
+                          }}
+                          className="block w-full rounded-lg border border-slate-200 bg-slate-50/60 p-3 text-left hover:border-sky-300 hover:bg-sky-50/40 transition-colors cursor-pointer"
+                        >
+                          <p className="text-xs font-medium text-slate-900">
+                            {phrase.german}
+                          </p>
+                          <p className="mt-1 text-[11px] text-slate-500">
+                            {phrase.english}
+                          </p>
+                        </button>
+                      )
+                    )}
+                  </div>
+                </div>
+
+                <div className="border-t border-slate-200 pt-4 text-xs leading-relaxed text-slate-500">
+                  Für flüssige Antworten im Live-Tempo bleibt der Dialogschritt schlank. Die vollständige Satzbau-, Register- und Formulierungsanalyse erhalten Sie am Ende über „Gespräch auswerten“.
+                </div>
               </div>
             )}
 
@@ -1053,6 +990,53 @@ export function SimulationStage({
                     <p className="text-sm leading-relaxed text-slate-700">
                       {evaluation.summary}
                     </p>
+
+                    {evaluation.registerCheck && (
+                      <div
+                        className={`rounded-lg border p-3 text-xs ${
+                          evaluation.registerCheck.status === 'konsequent'
+                            ? 'border-emerald-200 bg-emerald-50/50 text-emerald-900'
+                            : 'border-amber-200 bg-amber-50/50 text-amber-900'
+                        }`}
+                      >
+                        <div className="flex items-center gap-1.5 font-semibold">
+                          {evaluation.registerCheck.status === 'konsequent' ? (
+                            <CheckCircle2 className="h-3.5 w-3.5 text-emerald-700" />
+                          ) : (
+                            <AlertTriangle className="h-3.5 w-3.5 text-amber-700" />
+                          )}
+                          <span>Register-Check ({scenario.register})</span>
+                        </div>
+                        <p className="mt-1 leading-relaxed">{evaluation.registerCheck.verdict}</p>
+                      </div>
+                    )}
+
+                    {evaluation.grammarWordOrderNotes && evaluation.grammarWordOrderNotes.length > 0 && (
+                      <div className="border-t border-slate-200 pt-4">
+                        <h3 className="text-xs font-medium text-slate-700">
+                          Satzbau &amp; Grammatik
+                        </h3>
+                        <ul className="mt-1.5 space-y-1 text-xs text-slate-600">
+                          {evaluation.grammarWordOrderNotes.map((note, idx) => (
+                            <li key={idx}>• {note}</li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+
+                    {evaluation.phrasingUpgrades && evaluation.phrasingUpgrades.length > 0 && (
+                      <div className="border-t border-slate-200 pt-4 space-y-2.5">
+                        <h3 className="text-xs font-medium text-slate-700">
+                          Stärkere Formulierungen
+                        </h3>
+                        {evaluation.phrasingUpgrades.slice(0, 3).map((u, idx) => (
+                          <div key={idx} className="rounded-lg border border-slate-200 bg-slate-50/60 p-2.5 text-xs">
+                            <p className="text-slate-500">„{u.userSaid}“</p>
+                            <p className="mt-1 font-medium text-slate-900">→ „{u.nativeUpgrade}“</p>
+                          </div>
+                        ))}
+                      </div>
+                    )}
 
                     <div className="space-y-3 border-t border-slate-200 pt-4">
                       <h3 className="text-xs font-medium text-slate-700">

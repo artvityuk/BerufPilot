@@ -8,7 +8,14 @@ import { TopBar } from './components/TopBar.tsx';
 import type { AppView } from './components/TopBar.tsx';
 import { VocabularyDeck } from './components/VocabularyDeck.tsx';
 import { SCENARIOS } from './data/scenarios.ts';
-import type { CefrLevel, SavedSession, Scenario, ScenarioCategory, VocabItem } from './types.ts';
+import type {
+  CefrLevel,
+  InterviewStrictness,
+  SavedSession,
+  Scenario,
+  ScenarioCategory,
+  VocabItem,
+} from './types.ts';
 import {
   deleteSavedSession,
   loadSavedSessions,
@@ -21,6 +28,8 @@ import {
 export default function App() {
   const [activeView, setActiveView] = useState<AppView>('interview');
   const [selectedLevel, setSelectedLevel] = useState<CefrLevel>('B1');
+  const [selectedStrictness, setSelectedStrictness] =
+    useState<InterviewStrictness>('standard');
   const [selectedCategory, setSelectedCategory] = useState<'Alle' | ScenarioCategory>('Beruf & Interview');
 
   const [activeScenario, setActiveScenario] = useState<Scenario | null>(null);
@@ -59,10 +68,19 @@ export default function App() {
 
   const handleStartScenario = (scenario: Scenario) => {
     setSimulationMode('voice');
-    const enrichedScenario =
-      scenario.category === 'Beruf & Interview' && cvJobContext.trim() && !scenario.cvJobContext
-        ? { ...scenario, cvJobContext: cvJobContext.trim() }
-        : scenario;
+    const enrichedScenario: Scenario = {
+      ...scenario,
+      strictness:
+        scenario.category === 'Beruf & Interview'
+          ? scenario.strictness ?? selectedStrictness
+          : scenario.strictness,
+      cvJobContext:
+        scenario.category === 'Beruf & Interview' &&
+        cvJobContext.trim() &&
+        !scenario.cvJobContext
+          ? cvJobContext.trim()
+          : scenario.cvJobContext,
+    };
     setActiveScenario(enrichedScenario);
   };
 
@@ -124,6 +142,8 @@ export default function App() {
             scenarios={SCENARIOS}
             selectedLevel={selectedLevel}
             onSelectLevel={setSelectedLevel}
+            selectedStrictness={selectedStrictness}
+            onSelectStrictness={setSelectedStrictness}
             selectedCategory={selectedCategory}
             onSelectCategory={setSelectedCategory}
             cvJobContext={cvJobContext}
@@ -137,6 +157,7 @@ export default function App() {
       {customModalPreset && (
         <CustomScenarioModal
           initialPreset={customModalPreset}
+          defaultStrictness={selectedStrictness}
           onClose={() => setCustomModalPreset(null)}
           onCreate={handleCreateCustomScenario}
         />

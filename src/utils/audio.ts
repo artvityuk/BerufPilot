@@ -1,3 +1,5 @@
+import { authFetch } from './authClient.ts';
+
 let activeAudio: HTMLAudioElement | null = null;
 let activeCleanup: (() => void) | null = null;
 
@@ -21,7 +23,7 @@ export async function playGermanTts(
 ): Promise<void> {
   stopActiveAudio();
 
-  const res = await fetch('/api/tts', {
+  const res = await authFetch('/api/tts', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ text, voiceName, style }),

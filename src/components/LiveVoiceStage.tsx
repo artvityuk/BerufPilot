@@ -38,6 +38,11 @@ import {
 import type { RoomAmbienceHandle } from '../utils/ambientAudio.ts';
 import { playGermanTts, stopActiveAudio } from '../utils/audio.ts';
 import {
+  authFetch,
+  ensureSessionToken,
+  getWsAuthProtocols,
+} from '../utils/authClient.ts';
+import {
   computeRms,
   decodePcm24Base64ToFloat32,
   encodeFloat32ChunksToWavBlobUrl,
@@ -69,6 +74,12 @@ function buildSeedHints(scenario: Scenario): TeleprompterHints {
     starterPhrases: scenario.starterPhrases.slice(0, 3),
     keyVocabulary: [],
   };
+}
+
+function formatStrictnessLabel(strictness?: Scenario['strictness']): string {
+  if (strictness === 'friendly') return 'Entspannt';
+  if (strictness === 'challenging') return 'Anspruchsvoll';
+  return 'Standard';
 }
 
 export function LiveVoiceStage({
@@ -109,6 +120,12 @@ export function LiveVoiceStage({
   const [loadingTtsKey, setLoadingTtsKey] = useState<string | null>(null);
 
   const wsRef = useRef<WebSocket | null>(null);
+  const liveSessionIdRef = useRef<string | null>(null);
+  const serverTranscriptRef = useRef<Array<{ role: 'partner' | 'user'; german: string; timestamp?: number }> | null>(null);
+  const transcriptResolveRef = useRef<(() => void) | null>(null);
+  const lastPartnerUtteranceRef = useRef<string>('');
+  const lastHintsUtteranceRef = useRef<string>('');
+
   const inputAudioCtxRef = useRef<AudioContext | null>(null);
   const outputAudioCtxRef = useRef<AudioContext | null>(null);
   const voiceAnalyserRef = useRef<AnalyserNode | null>(null);
@@ -192,9 +209,10 @@ export function LiveVoiceStage({
   }, []);
 
   const refreshTeleprompterHints = useCallback(
-    async (partnerUtterance: string) => {
+    async (partnerUtterance: string, force = false) => {
       const cleaned = partnerUtterance.trim();
       if (cleaned.length < 8) return;
+      if (!force && lastHintsUtteranceRef.current === cleaned) return;
 
       hintsAbortRef.current?.abort();
       const controller = new AbortController();
@@ -202,7 +220,7 @@ export function LiveVoiceStage({
 
       setIsRefreshingHints(true);
       try {
-        const res = await fetch('/api/simulate/hints', {
+        const res = await authFetch('/api/simulate/hint', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           signal: controller.signal,
@@ -227,6 +245,7 @@ export function LiveVoiceStage({
         if (!res.ok) return;
         const data = (await res.json()) as TeleprompterHints;
         if (Array.isArray(data.starterPhrases) && data.starterPhrases.length > 0) {
+          lastHintsUtteranceRef.current = cleaned;
           setTeleprompterHints({
             starterPhrases: data.starterPhrases.slice(0, 3),
             keyVocabulary: Array.isArray(data.keyVocabulary) ? data.keyVocabulary.slice(0, 4) : [],
@@ -275,10 +294,10 @@ export function LiveVoiceStage({
         timestamp: Date.now(),
       });
       setLiveCaptionText(partnerText);
-      refreshTeleprompterHints(partnerText);
+      lastPartnerUtteranceRef.current = partnerText;
       pendingOutputRef.current = '';
     }
-  }, [refreshTeleprompterHints]);
+  }, []);
 
   const teardownMediaAndSocket = useCallback(() => {
     stopScheduledPlayback();
@@ -375,6 +394,11 @@ export function LiveVoiceStage({
     setTeleprompterHints(buildSeedHints(scenario));
 
     silentTurnsRef.current = [];
+    liveSessionIdRef.current = null;
+    serverTranscriptRef.current = null;
+    transcriptResolveRef.current = null;
+    lastPartnerUtteranceRef.current = '';
+    lastHintsUtteranceRef.current = '';
     pendingInputRef.current = '';
     pendingOutputRef.current = '';
     pendingUserChunksRef.current = [];
@@ -386,6 +410,8 @@ export function LiveVoiceStage({
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
         throw new Error('Ihr Browser unterstützt keine Echtzeit-Mikrofonaufnahme.');
       }
+
+      const token = await ensureSessionToken();
 
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: {
@@ -418,7 +444,10 @@ export function LiveVoiceStage({
       ambienceRef.current = ambience;
 
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const ws = new WebSocket(`${proto}//${window.location.host}/api/live`);
+      const ws = new WebSocket(
+        `${proto}//${window.location.host}/api/live`,
+        getWsAuthProtocols(token)
+      );
       wsRef.current = ws;
 
       ws.onopen = () => {
@@ -438,6 +467,8 @@ export function LiveVoiceStage({
               objectives: scenario.objectives,
               customContext: scenario.customContext,
               cvJobContext: scenario.cvJobContext,
+              strictness: scenario.strictness,
+              companyName: scenario.companyName,
             },
           })
         );
@@ -450,9 +481,14 @@ export function LiveVoiceStage({
             data?: string;
             text?: string;
             error?: string;
+            liveSessionId?: string;
+            turns?: Array<{ role: 'partner' | 'user'; german: string; timestamp?: number }>;
           };
 
           if (msg.type === 'ready') {
+            if (msg.liveSessionId) {
+              liveSessionIdRef.current = msg.liveSessionId;
+            }
             setSessionState('live');
             const source = inputCtx.createMediaStreamSource(stream);
             const processor = inputCtx.createScriptProcessor(4096, 1, 1);
@@ -519,9 +555,22 @@ export function LiveVoiceStage({
             }
           } else if (msg.type === 'outputTranscript' && msg.text) {
             pendingOutputRef.current += ` ${msg.text}`;
-            setLiveCaptionText(pendingOutputRef.current.trim());
+            const liveText = pendingOutputRef.current.trim();
+            lastPartnerUtteranceRef.current = liveText;
+            setLiveCaptionText(liveText);
           } else if (msg.type === 'turnComplete') {
             flushSilentTurns();
+          } else if (msg.type === 'transcript') {
+            if (msg.liveSessionId) {
+              liveSessionIdRef.current = msg.liveSessionId;
+            }
+            if (Array.isArray(msg.turns)) {
+              serverTranscriptRef.current = msg.turns;
+            }
+            if (transcriptResolveRef.current) {
+              transcriptResolveRef.current();
+              transcriptResolveRef.current = null;
+            }
           } else if (msg.type === 'error') {
             setErrorMessage(msg.error || 'Verbindungsfehler beim Live-Gespräch.');
             setSessionState('error');
@@ -587,22 +636,71 @@ export function LiveVoiceStage({
     }, 2600);
   };
 
+  const handleToggleNotesDrawer = () => {
+    setShowNotesDrawer((prev) => {
+      const next = !prev;
+      if (next) {
+        const latestUtterance =
+          lastPartnerUtteranceRef.current || pendingOutputRef.current.trim();
+        if (latestUtterance) {
+          refreshTeleprompterHints(latestUtterance);
+        }
+      }
+      return next;
+    });
+  };
+
   const handleEndAndEvaluate = async () => {
     flushSilentTurns();
+
+    const ws = wsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      await new Promise<void>((resolve) => {
+        const timer = window.setTimeout(() => {
+          transcriptResolveRef.current = null;
+          resolve();
+        }, 350);
+        transcriptResolveRef.current = () => {
+          window.clearTimeout(timer);
+          resolve();
+        };
+        try {
+          ws.send(JSON.stringify({ type: 'end' }));
+        } catch {
+          window.clearTimeout(timer);
+          transcriptResolveRef.current = null;
+          resolve();
+        }
+      });
+    }
+
     teardownMediaAndSocket();
     setShowNotesDrawer(false);
     setSessionState('ended');
 
-    const capturedTurns = [...silentTurnsRef.current];
+    let capturedTurns = [...silentTurnsRef.current];
+    if (
+      serverTranscriptRef.current &&
+      serverTranscriptRef.current.some((t) => t.role === 'user') &&
+      capturedTurns.filter((t) => t.role === 'user').length === 0
+    ) {
+      capturedTurns = serverTranscriptRef.current.map((t, idx) => ({
+        id: `srv-${idx}-${t.timestamp ?? Date.now()}`,
+        role: t.role,
+        german: t.german,
+        timestamp: t.timestamp ?? Date.now(),
+      }));
+    }
+
     setRecordedTurns(capturedTurns);
     const userTurnCount = capturedTurns.filter((t) => t.role === 'user').length;
-    if (capturedTurns.length === 0 || userTurnCount === 0) {
+    if (capturedTurns.length === 0 || (userTurnCount === 0 && !liveSessionIdRef.current)) {
       return;
     }
 
     setIsEvaluating(true);
     try {
-      const res = await fetch('/api/simulate/evaluate', {
+      const res = await authFetch('/api/simulate/debrief', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -614,6 +712,7 @@ export function LiveVoiceStage({
             cvJobContext: scenario.cvJobContext,
           },
           level,
+          liveSessionId: liveSessionIdRef.current ?? undefined,
           turns: capturedTurns.map((t) => ({ role: t.role, german: t.german })),
           completedObjectiveIds: [],
         }),
@@ -633,7 +732,7 @@ export function LiveVoiceStage({
         level,
         completedObjectives: scenario.objectives.length,
         totalObjectives: scenario.objectives.length,
-        turnCount: userTurnCount,
+        turnCount: Math.max(1, userTurnCount),
         timestamp: Date.now(),
         // Strip ephemeral blob: URLs before saving to localStorage
         turns: capturedTurns.map(({ audioUrl: _omit, ...rest }) => rest),
@@ -733,11 +832,17 @@ export function LiveVoiceStage({
               {scenario.title}
             </h1>
             <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-xs text-slate-500">
-              <span>{scenario.location}</span>
+              <span>{scenario.companyName || scenario.location}</span>
               <span aria-hidden="true">·</span>
               <span>{isInPersonScene ? 'Vor Ort (persönlich)' : 'Video-Konferenz'}</span>
               <span aria-hidden="true">·</span>
               <span>{scenario.register}</span>
+              {!isInPersonScene && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span>Stil: {formatStrictnessLabel(scenario.strictness)}</span>
+                </>
+              )}
               <span aria-hidden="true">·</span>
               <span className="font-mono tabular-nums">GER {level}</span>
             </div>
@@ -830,7 +935,13 @@ export function LiveVoiceStage({
               )}
             </div>
 
-            <div className="flex items-center gap-2.5">
+            <div className="flex flex-wrap items-center gap-2.5">
+              {(scenario.callerBadge || scenario.companyName) && !isInPersonScene && (
+                <span className="rounded-md border border-white/15 bg-slate-900/75 px-2.5 py-1 text-[11px] font-medium text-sky-200">
+                  {scenario.callerBadge || `${scenario.companyName} — Video-Erstgespräch`}
+                </span>
+              )}
+
               {repeatNotice && (
                 <span className="rounded-md border border-sky-400/40 bg-sky-950/80 px-2.5 py-1 text-[11px] text-sky-200">
                   Wiederholung angefragt…
@@ -1035,10 +1146,46 @@ export function LiveVoiceStage({
               </div>
 
               <div className="flex-1 overflow-y-auto px-5 py-4 space-y-5">
+                {scenario.topSkills && scenario.topSkills.length > 0 && (
+                  <div>
+                    <span className="text-[11px] font-medium uppercase tracking-wider text-amber-300">
+                      Kernkompetenzen aus der Anzeige
+                    </span>
+                    <div className="mt-2 flex flex-wrap gap-1.5">
+                      {scenario.topSkills.map((skill, idx) => (
+                        <span
+                          key={idx}
+                          className="rounded-md border border-white/15 bg-white/5 px-2.5 py-1 text-[11px] font-medium text-slate-100"
+                        >
+                          {skill}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
                 <div>
-                  <span className="text-[11px] font-medium uppercase tracking-wider text-sky-300">
-                    Natürliche Satzanfänge
-                  </span>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-medium uppercase tracking-wider text-sky-300">
+                      Natürliche Satzanfänge
+                    </span>
+                    {(lastPartnerUtteranceRef.current || pendingOutputRef.current.trim()) && (
+                      <button
+                        type="button"
+                        disabled={isRefreshingHints}
+                        onClick={() =>
+                          refreshTeleprompterHints(
+                            lastPartnerUtteranceRef.current || pendingOutputRef.current.trim(),
+                            true
+                          )
+                        }
+                        className="inline-flex items-center gap-1 text-[11px] font-medium text-sky-300 hover:text-sky-200 disabled:opacity-50 cursor-pointer"
+                      >
+                        <RefreshCw className="h-3 w-3" />
+                        <span>Tipps aktualisieren</span>
+                      </button>
+                    )}
+                  </div>
                   <div className="mt-2.5 space-y-2.5">
                     {teleprompterHints.starterPhrases.map((phrase, idx) => (
                       <div
@@ -1145,7 +1292,7 @@ export function LiveVoiceStage({
 
                   <button
                     type="button"
-                    onClick={() => setShowNotesDrawer((n) => !n)}
+                    onClick={handleToggleNotesDrawer}
                     className={`inline-flex h-11 items-center gap-2 rounded-lg border px-4 text-xs sm:text-sm font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                       showNotesDrawer
                         ? 'border-sky-400/50 bg-sky-500/20 text-sky-100 hover:bg-sky-500/30'
@@ -1308,6 +1455,19 @@ export function LiveVoiceStage({
                       </p>
                     </div>
                   )}
+                </div>
+              )}
+
+              {evaluation.grammarWordOrderNotes && evaluation.grammarWordOrderNotes.length > 0 && (
+                <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4">
+                  <h3 className="text-xs font-semibold text-slate-900">
+                    Satzbau &amp; Grammatik-Checks (Hauptsatz / Nebensatz &amp; Fälle)
+                  </h3>
+                  <ul className="mt-2.5 space-y-1.5 text-xs leading-relaxed text-slate-700">
+                    {evaluation.grammarWordOrderNotes.map((note, idx) => (
+                      <li key={idx}>• {note}</li>
+                    ))}
+                  </ul>
                 </div>
               )}
 
