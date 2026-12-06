@@ -2,6 +2,8 @@ export type CefrLevel = 'A2' | 'B1' | 'B2' | 'C1';
 
 export type InterviewStrictness = 'friendly' | 'standard' | 'challenging';
 
+export type DachRegion = 'munich' | 'hamburg' | 'vienna' | 'zurich';
+
 export type PlanTier = 'free' | 'relocation' | 'career_pro';
 
 export type PaywallReason =
@@ -58,6 +60,7 @@ export interface Scenario {
   customContext?: string;
   cvJobContext?: string;
   strictness?: InterviewStrictness;
+  region?: DachRegion;
   companyName?: string;
   callerBadge?: string;
   topSkills?: string[];
@@ -75,6 +78,8 @@ export interface TeleprompterVocab {
 }
 
 export interface TeleprompterHints {
+  stickyKeywords?: string[];
+  powerVerb?: string;
   starterPhrases: SuggestedReply[];
   keyVocabulary: TeleprompterVocab[];
 }
@@ -141,6 +146,15 @@ export interface DebriefVocabItem {
   example: string;
 }
 
+export interface HiringVerdict {
+  status:
+    | 'Einladung zur 2. Runde'
+    | 'Wackelkandidat (Sprachlich unsicher)'
+    | 'Absage (Zu vage / Register-Fehler)';
+  recruiterNote: string;
+  dachCulturalFeedback: string;
+}
+
 export interface SessionEvaluation {
   summary: string;
   estimatedCefr: CefrLevel;
@@ -148,6 +162,7 @@ export interface SessionEvaluation {
   focusAreas: string[];
   rubric: RubricCriterion[];
   nextStepAdvice: string;
+  hiringVerdict?: HiringVerdict;
   registerCheck?: RegisterCheck;
   fillerWordCheck?: FillerWordCheck;
   phrasingUpgrades?: PhrasingUpgrade[];

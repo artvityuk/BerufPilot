@@ -11,6 +11,7 @@ import { VocabularyDeck } from './components/VocabularyDeck.tsx';
 import { SCENARIOS } from './data/scenarios.ts';
 import type {
   CefrLevel,
+  DachRegion,
   InterviewStrictness,
   PaywallReason,
   SavedSession,
@@ -41,6 +42,7 @@ export default function App() {
   const [selectedLevel, setSelectedLevel] = useState<CefrLevel>('B1');
   const [selectedStrictness, setSelectedStrictness] =
     useState<InterviewStrictness>('standard');
+  const [selectedRegion, setSelectedRegion] = useState<DachRegion>('munich');
   const [selectedCategory, setSelectedCategory] = useState<'Alle' | ScenarioCategory>('Beruf & Interview');
 
   const [activeScenario, setActiveScenario] = useState<Scenario | null>(null);
@@ -130,6 +132,10 @@ export default function App() {
         scenario.category === 'Beruf & Interview'
           ? scenario.strictness ?? selectedStrictness
           : scenario.strictness,
+      region:
+        scenario.category === 'Beruf & Interview'
+          ? scenario.region ?? selectedRegion
+          : scenario.region,
       cvJobContext:
         scenario.category === 'Beruf & Interview' &&
         cvJobContext.trim() &&
@@ -156,6 +162,7 @@ export default function App() {
     setActiveScenario({
       ...starterScenario,
       strictness: 'standard',
+      region: selectedRegion,
       cvJobContext: cvJobContext.trim() || starterScenario.cvJobContext,
     });
   };
@@ -171,7 +178,10 @@ export default function App() {
     }
     setCustomModalPreset(null);
     setSimulationMode('voice');
-    setActiveScenario(scenario);
+    setActiveScenario({
+      ...scenario,
+      region: scenario.region ?? selectedRegion,
+    });
   };
 
   return (
@@ -237,6 +247,8 @@ export default function App() {
             onSelectLevel={setSelectedLevel}
             selectedStrictness={selectedStrictness}
             onSelectStrictness={handleSelectStrictness}
+            selectedRegion={selectedRegion}
+            onSelectRegion={setSelectedRegion}
             selectedCategory={selectedCategory}
             onSelectCategory={setSelectedCategory}
             cvJobContext={cvJobContext}

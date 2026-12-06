@@ -102,6 +102,14 @@ export function ProgressView({
                           <span className="font-mono font-medium text-sky-700 tabular-nums">
                             Einschätzung {session.evaluation.estimatedCefr}
                           </span>
+                          {session.evaluation.hiringVerdict && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span className="font-medium text-slate-800">
+                                {session.evaluation.hiringVerdict.status}
+                              </span>
+                            </>
+                          )}
                         </>
                       )}
                       <span aria-hidden="true">·</span>
@@ -164,6 +172,16 @@ export function ProgressView({
                         <h3 className="text-xs font-medium text-slate-700">
                           Bewertung
                         </h3>
+                        {session.evaluation.hiringVerdict && (
+                          <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs space-y-1">
+                            <p className="font-semibold text-slate-900">
+                              {session.evaluation.hiringVerdict.status}
+                            </p>
+                            <p className="leading-relaxed text-slate-700">
+                              {session.evaluation.hiringVerdict.recruiterNote}
+                            </p>
+                          </div>
+                        )}
                         <p className="text-xs leading-relaxed text-slate-600">
                           {session.evaluation.summary}
                         </p>

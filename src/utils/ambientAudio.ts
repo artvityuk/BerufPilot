@@ -1,7 +1,7 @@
-export type AmbienceKind = 'transit' | 'airport' | 'indoor' | 'none';
+export type AmbienceKind = 'office' | 'transit' | 'airport' | 'indoor' | 'none';
 
 export function getAmbienceKind(scenarioId: string, category: string): AmbienceKind {
-  if (category === 'Beruf & Interview') return 'none';
+  if (category === 'Beruf & Interview') return 'office';
   if (scenarioId.includes('ubahn')) return 'transit';
   if (scenarioId.includes('flight')) return 'airport';
   return 'indoor';
@@ -13,8 +13,8 @@ export interface RoomAmbienceHandle {
 }
 
 /**
- * Generates ultra-subtle Web Audio room/station ambience so in-person scenarios
- * feel physically situated rather than sounding like a sterile phone call.
+ * Generates ultra-subtle Web Audio room/office/station ambience (3–5% gain)
+ * so calls feel physically situated rather than dead silent between turns.
  */
 export function startRoomAmbience(
   ctx: AudioContext,
@@ -24,7 +24,7 @@ export function startRoomAmbience(
     return { stop: () => {}, setMuted: () => {} };
   }
 
-  const bufferSize = ctx.sampleRate * 3;
+  const bufferSize = ctx.sampleRate * 4;
   const noiseBuffer = ctx.createBuffer(1, bufferSize, ctx.sampleRate);
   const output = noiseBuffer.getChannelData(0);
 
@@ -40,6 +40,18 @@ export function startRoomAmbience(
     output[i] = (b0 + b1 + b2 + white * 0.1848) * 0.04;
   }
 
+  // Add sparse ultra-faint distant keyboard clicks for modern office bed
+  if (kind === 'office') {
+    for (let k = 0; k < 9; k++) {
+      const idx = Math.floor((k * 0.41 + Math.random() * 0.2) * ctx.sampleRate);
+      if (idx + 64 < bufferSize) {
+        for (let s = 0; s < 48; s++) {
+          output[idx + s] += (Math.random() * 2 - 1) * 0.015 * Math.exp(-s / 10);
+        }
+      }
+    }
+  }
+
   const noise = ctx.createBufferSource();
   noise.buffer = noiseBuffer;
   noise.loop = true;
@@ -47,15 +59,19 @@ export function startRoomAmbience(
   const filter = ctx.createBiquadFilter();
   const masterGain = ctx.createGain();
 
-  if (kind === 'transit') {
+  if (kind === 'office') {
+    filter.type = 'lowpass';
+    filter.frequency.value = 320;
+    masterGain.gain.value = 0.038;
+  } else if (kind === 'transit') {
     filter.type = 'lowpass';
     filter.frequency.value = 340;
-    masterGain.gain.value = 0.08;
+    masterGain.gain.value = 0.05;
   } else if (kind === 'airport') {
     filter.type = 'bandpass';
     filter.frequency.value = 460;
     filter.Q.value = 0.7;
-    masterGain.gain.value = 0.055;
+    masterGain.gain.value = 0.045;
   } else {
     filter.type = 'lowpass';
     filter.frequency.value = 260;
@@ -83,6 +99,97 @@ export function startRoomAmbience(
       masterGain.gain.setTargetAtTime(muted ? 0 : baseGain, ctx.currentTime, 0.08);
     },
   };
+}
+
+/**
+ * Plays a realistic 2-ring German/European video-call dial tone during handshake.
+ */
+export function playCallDialTone(ctx: AudioContext): void {
+  try {
+    if (ctx.state === 'suspended') {
+      void ctx.resume();
+    }
+    const now = ctx.currentTime;
+    const rings = [0, 0.72];
+
+    rings.forEach((offset) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(425, now + offset);
+
+      gain.gain.setValueAtTime(0.0001, now + offset);
+      gain.gain.exponentialRampToValueAtTime(0.045, now + offset + 0.04);
+      gain.gain.setValueAtTime(0.045, now + offset + 0.34);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + offset + 0.42);
+
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now + offset);
+      osc.stop(now + offset + 0.45);
+    });
+  } catch {
+    // ignore Web Audio autoplay errors cleanly
+  }
+}
+
+/**
+ * Plays a crisp descending Teams/Zoom hang-up chime when ending the call.
+ */
+export function playCallHangupChime(): void {
+  try {
+    const AudioCtx = window.AudioContext;
+    if (!AudioCtx) return;
+    const ctx = new AudioCtx();
+    const now = ctx.currentTime;
+    const notes = [
+      { freq: 587.33, start: 0, dur: 0.11 },
+      { freq: 440.0, start: 0.11, dur: 0.18 },
+    ];
+
+    notes.forEach((n) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(n.freq, now + n.start);
+      gain.gain.setValueAtTime(0.0001, now + n.start);
+      gain.gain.exponentialRampToValueAtTime(0.06, now + n.start + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + n.start + n.dur);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now + n.start);
+      osc.stop(now + n.start + n.dur + 0.02);
+    });
+
+    window.setTimeout(() => {
+      ctx.close().catch(() => {});
+    }, 550);
+  } catch {
+    // ignore Web Audio failure
+  }
+}
+
+/**
+ * Plays a brief, subtle audio packet jitter artifact during simulated call friction.
+ */
+export function playBriefConnectionGlitch(ctx: AudioContext): void {
+  try {
+    const bufferSize = Math.floor(ctx.sampleRate * 0.22);
+    const buf = ctx.createBuffer(1, bufferSize, ctx.sampleRate);
+    const data = buf.getChannelData(0);
+    for (let i = 0; i < bufferSize; i++) {
+      data[i] = (i % 180 < 30 ? (Math.random() * 2 - 1) * 0.12 : 0) * Math.exp(-i / (bufferSize * 0.7));
+    }
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    const gain = ctx.createGain();
+    gain.gain.value = 0.25;
+    src.connect(gain);
+    gain.connect(ctx.destination);
+    src.start();
+  } catch {
+    // ignore
+  }
 }
 
 /**

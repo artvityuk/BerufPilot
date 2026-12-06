@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { ArrowRight, Briefcase, Building2, ChevronDown, ChevronUp, FileText, Lock, MessageSquare, PhoneCall, Plane, Sparkles, Stethoscope, TrainFront } from 'lucide-react';
-import type { CefrLevel, InterviewStrictness, PaywallReason, PlanTier, Scenario, ScenarioCategory } from '../types.ts';
+import type { CefrLevel, DachRegion, InterviewStrictness, PaywallReason, PlanTier, Scenario, ScenarioCategory } from '../types.ts';
 
 interface ScenarioHubProps {
   scenarios: Scenario[];
@@ -8,6 +8,8 @@ interface ScenarioHubProps {
   onSelectLevel: (level: CefrLevel) => void;
   selectedStrictness: InterviewStrictness;
   onSelectStrictness: (strictness: InterviewStrictness) => void;
+  selectedRegion: DachRegion;
+  onSelectRegion: (region: DachRegion) => void;
   selectedCategory: 'Alle' | ScenarioCategory;
   onSelectCategory: (cat: 'Alle' | ScenarioCategory) => void;
   cvJobContext: string;
@@ -32,6 +34,13 @@ const STRICTNESS_MODES: Array<{ id: InterviewStrictness; label: string; hint: st
   { id: 'friendly', label: 'Entspannt', hint: 'Warm & geduldig' },
   { id: 'standard', label: 'Standard', hint: 'Ausgewogen' },
   { id: 'challenging', label: 'Anspruchsvoll', hint: 'Direkt & kritisch' },
+];
+
+const DACH_REGIONS: Array<{ id: DachRegion; label: string; hint: string }> = [
+  { id: 'munich', label: 'München', hint: 'Grüß Gott · Süddeutsch' },
+  { id: 'hamburg', label: 'Hamburg', hint: 'Moin · Norddeutsch' },
+  { id: 'vienna', label: 'Wien', hint: 'Grüß Gott · Österreich' },
+  { id: 'zurich', label: 'Zürich', hint: 'Grüezi · Schweiz' },
 ];
 
 const CATEGORIES: Array<'Alle' | ScenarioCategory> = [
@@ -81,6 +90,8 @@ export function ScenarioHub({
   onSelectLevel,
   selectedStrictness,
   onSelectStrictness,
+  selectedRegion,
+  onSelectRegion,
   selectedCategory,
   onSelectCategory,
   cvJobContext,
@@ -156,43 +167,77 @@ export function ScenarioHub({
               </div>
             </div>
             {isInterviewFocus && (
-              <div className="w-full lg:w-auto">
-                <div className="mb-1.5 flex items-center justify-between gap-4 text-xs text-slate-500">
-                  <span>Interviewer-Stil</span>
-                  <span className="text-slate-700">
-                    {STRICTNESS_MODES.find((m) => m.id === selectedStrictness)?.hint}
-                  </span>
+              <>
+                <div className="w-full lg:w-auto">
+                  <div className="mb-1.5 flex items-center justify-between gap-4 text-xs text-slate-500">
+                    <span>Interviewer-Stil</span>
+                    <span className="text-slate-700">
+                      {STRICTNESS_MODES.find((m) => m.id === selectedStrictness)?.hint}
+                    </span>
+                  </div>
+                  <div
+                    role="group"
+                    aria-label="Interviewer-Stil"
+                    className="grid grid-cols-3 gap-1 rounded-lg bg-slate-100 p-1"
+                  >
+                    {STRICTNESS_MODES.map((mode) => {
+                      const active = selectedStrictness === mode.id;
+                      const locked = planTier === 'free' && mode.id === 'challenging';
+                      return (
+                        <button
+                          key={mode.id}
+                          type="button"
+                          onClick={() =>
+                            locked
+                              ? onOpenPaywall('challenging_mode')
+                              : onSelectStrictness(mode.id)
+                          }
+                          className={`inline-flex items-center justify-center gap-1 rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                            active
+                              ? 'bg-white text-slate-950 shadow-xs'
+                              : 'text-slate-600 hover:text-slate-900'
+                          }`}
+                        >
+                          {locked && <Lock className="h-3 w-3 text-slate-400" />}
+                          <span>{mode.label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
-                <div
-                  role="group"
-                  aria-label="Interviewer-Stil"
-                  className="grid grid-cols-3 gap-1 rounded-lg bg-slate-100 p-1"
-                >
-                  {STRICTNESS_MODES.map((mode) => {
-                    const active = selectedStrictness === mode.id;
-                    const locked = planTier === 'free' && mode.id === 'challenging';
-                    return (
-                      <button
-                        key={mode.id}
-                        type="button"
-                        onClick={() =>
-                          locked
-                            ? onOpenPaywall('challenging_mode')
-                            : onSelectStrictness(mode.id)
-                        }
-                        className={`inline-flex items-center justify-center gap-1 rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                          active
-                            ? 'bg-white text-slate-950 shadow-xs'
-                            : 'text-slate-600 hover:text-slate-900'
-                        }`}
-                      >
-                        {locked && <Lock className="h-3 w-3 text-slate-400" />}
-                        <span>{mode.label}</span>
-                      </button>
-                    );
-                  })}
+
+                <div className="w-full lg:w-auto">
+                  <div className="mb-1.5 flex items-center justify-between gap-4 text-xs text-slate-500">
+                    <span>DACH-Region &amp; Tonfall</span>
+                    <span className="text-slate-700">
+                      {DACH_REGIONS.find((r) => r.id === selectedRegion)?.hint}
+                    </span>
+                  </div>
+                  <div
+                    role="group"
+                    aria-label="DACH-Region"
+                    className="grid grid-cols-4 gap-1 rounded-lg bg-slate-100 p-1"
+                  >
+                    {DACH_REGIONS.map((reg) => {
+                      const active = selectedRegion === reg.id;
+                      return (
+                        <button
+                          key={reg.id}
+                          type="button"
+                          onClick={() => onSelectRegion(reg.id)}
+                          className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                            active
+                              ? 'bg-white text-slate-950 shadow-xs'
+                              : 'text-slate-600 hover:text-slate-900'
+                          }`}
+                        >
+                          {reg.label}
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
-              </div>
+              </>
             )}
           </div>
         </div>

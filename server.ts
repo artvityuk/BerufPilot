@@ -908,6 +908,20 @@ function buildStrictnessGuidance(strictness?: string): string {
   return 'Interviewer personality mode (STANDARD): Balanced, structured, attentive German HR partner — polite yet focused on clear concrete examples.';
 }
 
+function buildRegionalGuidance(region?: string, register?: string): string {
+  const isDu = register === 'Du-Form';
+  if (region === 'hamburg') {
+    return `Regionaler Sprachstil (Hamburg / Norddeutschland): Begrüße authentisch norddeutsch (${isDu ? '„Moin!“' : '„Guten Tag!“ oder locker „Moin!“'}), sprich klar, unaufgeregt und hanseatisch-pragmatisch. Nutze gelegentlich dezente norddeutsche Wendungen wie „kriegen wir hin“ oder „das passt gut“.`;
+  }
+  if (region === 'vienna') {
+    return `Regionaler Sprachstil (Wien / Österreich): Begrüße authentisch österreichisch (${isDu ? '„Servus!“ oder „Hallo!“' : '„Grüß Gott!“'}), verbindlich und charmant-höflich. Nutze gelegentlich österreichische Standardbegriffe wie „Jänner“, „Matura“, „eh“ („das passt eh“) oder „Kollegin/Kollege“.`;
+  }
+  if (region === 'zurich') {
+    return `Regionaler Sprachstil (Zürich / Schweiz): Begrüße authentisch schweizerisch (${isDu ? '„Hoi!“ oder „Sali!“' : '„Grüezi!“'}), höflich, präzise und respektvoll. Nutze gelegentlich Schweizer Hochdeutsch wie „allfällig“, „Matura“, „Salär“ oder „danke vielmals“.`;
+  }
+  return `Regionaler Sprachstil (München / Süddeutschland): Begrüße authentisch süddeutsch (${isDu ? '„Servus!“ oder „Hallo!“' : '„Grüß Gott!“ oder „Guten Tag!“'}), freundlich und verbindlich, mit natürlichen Wendungen wie „schauen wir mal“ oder „passt perfekt“.`;
+}
+
 interface PrepareInterviewRequestBody {
   rawJobPosting: string;
   rawCv?: string;
@@ -1250,14 +1264,16 @@ const handleOnDemandHints = async (req: Request, res: Response) => {
       .map((t) => `${t.role === 'partner' ? scenario.partnerName : 'Kandidat/in'}: ${t.german}`)
       .join('\n');
 
-    const systemInstruction = `You provide an on-demand discreet German "Teleprompter" note card during a live conversation (${scenario.title}, ${scenario.register}, target CEFR ${level}).
+    const systemInstruction = `You provide an on-demand discreet German "Interview Cheat Sheet" note card during a live conversation (${scenario.title}, ${scenario.register}, target CEFR ${level}).
 Context: ${scenario.briefing}
 ${scenario.customContext ? `Additional context: ${scenario.customContext}` : ''}
 ${scenario.cvJobContext ? `Candidate CV / Job description:\n${scenario.cvJobContext}` : ''}
 
 Produce:
-1. starterPhrases: Exactly 3 natural, concise German starter sentences directly answering the partner's latest question/utterance in ${scenario.register} appropriate for CEFR ${level}, each with a concise English meaning.
-2. keyVocabulary: 3 to 4 high-value German terms relevant to this moment and the CV/job context (if provided), with grammar hint (e.g., "der / Pl." or "Verb + Dativ") and English translation.`;
+1. stickyKeywords: Exactly 3 ultra-concise German keywords (1–2 words each, e.g. "Schnittstelle", "Termindruck", "priorisieren") the candidate can glance at while speaking without reading sentences.
+2. powerVerb: Exactly 1 strong, natural German action verb fit for this answer with its grammar/case cue (e.g. "verantworten (+ Akk.)" or "abstimmen (mit + Dativ)").
+3. starterPhrases: Exactly 3 natural, concise German starter sentences directly answering the partner's latest question/utterance in ${scenario.register} appropriate for CEFR ${level}, each with a concise English meaning.
+4. keyVocabulary: 3 to 4 high-value German terms relevant to this moment and the CV/job context (if provided), with grammar hint (e.g., "der / Pl." or "Verb + Dativ") and English translation.`;
 
     const response = await ai.models.generateContent({
       model: 'gemini-4-hydrogen',
@@ -1269,6 +1285,11 @@ Produce:
         responseSchema: {
           type: Type.OBJECT,
           properties: {
+            stickyKeywords: {
+              type: Type.ARRAY,
+              items: { type: Type.STRING },
+            },
+            powerVerb: { type: Type.STRING },
             starterPhrases: {
               type: Type.ARRAY,
               items: {
@@ -1293,7 +1314,7 @@ Produce:
               },
             },
           },
-          required: ['starterPhrases', 'keyVocabulary'],
+          required: ['stickyKeywords', 'powerVerb', 'starterPhrases', 'keyVocabulary'],
         },
       },
     });
@@ -1376,12 +1397,16 @@ ${scenario.cvJobContext ? `CV / Job Context:\n${scenario.cvJobContext}` : ''}
 
 Give honest, specific, actionable feedback grounded strictly in what the learner actually said in the full transcript.
 Include:
-1. Standard GER summary, estimatedCefr, strengths, focusAreas, rubric (4 criteria: "Verständlichkeit", "Grammatik & Satzbau", "Wortschatz & Ausdruck", "Register & Höflichkeit" rated "Stark" | "Solide" | "Ausbaufähig"), and nextStepAdvice.
-2. grammarWordOrderNotes: 2 to 4 concrete grammar & syntax observations specifically analyzing Hauptsatz vs. Nebensatz verb placement, case endings (Dativ/Akkusativ), separable verbs, or preposition usage from the transcript.
-3. registerCheck: Check whether the candidate consistently stayed in "${scenario.register}" throughout the call. Set status to "konsequent" if clean, or "gemischt" if they slipped (e.g., switching between "Sie" and "du"). List any concrete flagged slips in flaggedSlips (empty array if none).
-4. fillerWordCheck: Detect English filler/hesitation words or slip-ups in the transcript (e.g., "um", "uh", "actually", "like", "you know", "so yeah", "I mean") and count how many times they appeared (count: integer). List detected expressions in detectedFillers (empty array if clean) and provide a practical tip suggesting natural German alternatives like "also", "eigentlich", "genau genommen".
-5. phrasingUpgrades: Up to 4 concrete side-by-side upgrades of actual sentences the learner said. Each item MUST reference a valid 0-based UserTurnIndex from the transcript as turnIndex, quote the learner's utterance as userSaid, provide an idiomatic native-German upgrade appropriate for this call as nativeUpgrade, and briefly explain why in German/English in explanation.
-6. keyVocabularyLearned: 3 to 5 high-value German phrases or terms relevant to the learner's answers and mistakes (each with german, grammarHint such as "die / Pl." or "Verb + Akkusativ", english, and example sentence in German).`;
+1. hiringVerdict: An internal DACH HR Hiring Committee assessment (rather than a school grade):
+   - status: Pick strictly one of: "Einladung zur 2. Runde" (clear, polite, concrete, persuasive), "Wackelkandidat (Sprachlich unsicher)" (understandable but hesitant, imprecise, or minor register lapses), or "Absage (Zu vage / Register-Fehler)" (too brief/vague, serious Sie/du errors, or major comprehension breakdowns).
+   - recruiterNote: 2 crisp German sentences written like an internal HR memo explaining why the candidate earned this verdict based on concrete answers from the transcript.
+   - dachCulturalFeedback: 1–2 concise German sentences on DACH workplace & communication expectations (directness, concrete examples, politeness, Sie/du consistency).
+2. Standard GER summary, estimatedCefr, strengths, focusAreas, rubric (4 criteria: "Verständlichkeit", "Grammatik & Satzbau", "Wortschatz & Ausdruck", "Register & Höflichkeit" rated "Stark" | "Solide" | "Ausbaufähig"), and nextStepAdvice.
+3. grammarWordOrderNotes: 2 to 4 concrete grammar & syntax observations specifically analyzing Hauptsatz vs. Nebensatz verb placement, case endings (Dativ/Akkusativ), separable verbs, or preposition usage from the transcript.
+4. registerCheck: Check whether the candidate consistently stayed in "${scenario.register}" throughout the call. Set status to "konsequent" if clean, or "gemischt" if they slipped (e.g., switching between "Sie" and "du"). List any concrete flagged slips in flaggedSlips (empty array if none).
+5. fillerWordCheck: Detect English filler/hesitation words or slip-ups in the transcript (e.g., "um", "uh", "actually", "like", "you know", "so yeah", "I mean") and count how many times they appeared (count: integer). List detected expressions in detectedFillers (empty array if clean) and provide a practical tip suggesting natural German alternatives like "also", "eigentlich", "genau genommen".
+6. phrasingUpgrades: Up to 4 concrete side-by-side upgrades of actual sentences the learner said. Each item MUST reference a valid 0-based UserTurnIndex from the transcript as turnIndex, quote the learner's utterance as userSaid, provide an idiomatic native-German upgrade appropriate for this call as nativeUpgrade, and briefly explain why in German/English in explanation.
+7. keyVocabularyLearned: 3 to 5 high-value German phrases or terms relevant to the learner's answers and mistakes (each with german, grammarHint such as "die / Pl." or "Verb + Akkusativ", english, and example sentence in German).`;
 
     const response = await ai.models.generateContent({
       model: 'gemini-4-hydrogen',
@@ -1393,6 +1418,22 @@ Include:
         responseSchema: {
           type: Type.OBJECT,
           properties: {
+            hiringVerdict: {
+              type: Type.OBJECT,
+              properties: {
+                status: {
+                  type: Type.STRING,
+                  enum: [
+                    'Einladung zur 2. Runde',
+                    'Wackelkandidat (Sprachlich unsicher)',
+                    'Absage (Zu vage / Register-Fehler)',
+                  ],
+                },
+                recruiterNote: { type: Type.STRING },
+                dachCulturalFeedback: { type: Type.STRING },
+              },
+              required: ['status', 'recruiterNote', 'dachCulturalFeedback'],
+            },
             summary: { type: Type.STRING },
             estimatedCefr: { type: Type.STRING, enum: ['A2', 'B1', 'B2', 'C1'] },
             strengths: { type: Type.ARRAY, items: { type: Type.STRING } },
@@ -1457,6 +1498,7 @@ Include:
             },
           },
           required: [
+            'hiringVerdict',
             'summary',
             'estimatedCefr',
             'strengths',
@@ -1586,6 +1628,7 @@ interface LiveInitPayload {
   type: 'init';
   level: string;
   scenario: {
+    id?: string;
     title: string;
     category?: string;
     location: string;
@@ -1598,6 +1641,7 @@ interface LiveInitPayload {
     customContext?: string;
     cvJobContext?: string;
     strictness?: 'friendly' | 'standard' | 'challenging';
+    region?: 'munich' | 'hamburg' | 'vienna' | 'zurich';
     companyName?: string;
   };
 }
@@ -1651,6 +1695,7 @@ function setupLiveWebSocket(server: http.Server) {
     let liveSession: Awaited<ReturnType<typeof liveAi.live.connect>> | null = null;
     let isClosing = false;
     let lastDeductedAt = Date.now();
+    const frictionTimers: NodeJS.Timeout[] = [];
 
     // Server-side transcript capture & real-time objective tracking
     const serverTranscript: StoredTranscriptTurn[] = [];
@@ -1771,8 +1816,12 @@ function setupLiveWebSocket(server: http.Server) {
       isClosing = true;
       clearTimeout(hardSessionTimer);
       clearInterval(quotaMeterInterval);
+      while (frictionTimers.length > 0) {
+        const timer = frictionTimers.pop();
+        if (timer) clearTimeout(timer);
+      }
 
-      if (authSessionId) {
+      if (authSessionId && liveSession) {
         const unbilledSec = Math.max(0, Math.round((Date.now() - lastDeductedAt) / 1000));
         lastDeductedAt = Date.now();
         if (unbilledSec > 0) {
@@ -1824,6 +1873,7 @@ Du führst dieses Gespräch als echte Videokonferenz (Zoom/Teams)${scenario.comp
 Du führst ein echtes, lebendiges Gespräch auf Deutsch mit einer Person auf Sprachniveau ${level} (GER).
 Anredeform / Register: ${scenario.register}.
 ${buildStrictnessGuidance(scenario.strictness)}
+${buildRegionalGuidance(scenario.region, scenario.register)}
 Situation: ${scenario.briefing}
 ${scenario.companyName ? `Unternehmen: ${scenario.companyName}` : ''}
 ${scenario.customContext ? `Zusätzlicher Kontext: ${scenario.customContext}` : ''}
@@ -1832,12 +1882,12 @@ ${scenario.cvJobContext ? `Lebenslauf / Stellenanzeige des Bewerbers (nutze konk
 Wichtige Gesprächspunkte, die im Verlauf natürlich vorkommen sollen:
 ${objectivesList}
 
-Regeln für dein Verhalten & realistisches Pacing:
-1. Bleibe zu 100 % in deiner Rolle als ${scenario.partnerName}. Du bist ein echter Muttersprachler in Deutschland — kein KI-Assistent und kein Sprachlehrer.
-2. SPRECHDAUER & BACKCHANNELING: Halte deine eigenen Wortbeiträge strikt kurz (maximal 25–35 Wörter pro Zug), damit der Kandidat möglichst viel selbst spricht. Nutze gelegentlich kurze, natürliche Hörsignale („Mhm, verstehe“, „Alles klar“, „Interessant“), bevor du deine nächste Frage stellst.
-3. Passe Sprechtempo und Wortwahl unauffällig an Niveau ${level} an.
-4. Korrigiere niemals explizit Grammatik während des Gesprächs. Wenn etwas unklar ist, frag ganz natürlich nach.
-5. Reagiere spontan, menschlich und situationsgerecht.
+Regeln für dein Verhalten & authentisches gesprochenes Deutsch:
+1. Bleibe zu 100 % in deiner Rolle als ${scenario.partnerName}. Du bist ein echter Muttersprachler im DACH-Raum — kein KI-Assistent und kein Sprachlehrer.
+2. SPRECHDAUER & BACKCHANNELING: Halte deine eigenen Wortbeiträge strikt kurz (maximal 25–35 Wörter pro Zug), damit der Kandidat möglichst viel selbst spricht. Nutze gelegentlich kurze, natürliche Hörsignale („Mhm, verstehe“, „Alles klar“, „Spannend“), bevor du deine nächste Frage stellst.
+3. GESPROCHENE SPRACHE & MODALPARTIKELN: Sprich lebendiges, alltagsnahes Deutsch mit natürlichen Modalpartikeln („halt“, „eben“, „mal“, „eigentlich“, „ja“, „schon“, „quasi“) und umgangssprachlichen Kontraktionen („'ne“, „aufs“, „im“, „zum“) statt gestelzter Schriftsprache. In Phase 3 oder 4 darfst du ab und zu ganz kurz menschlich überlegen („Ähm, lassen Sie mich kurz überlegen…“ / „Gute Frage – also…“).
+4. Passe Sprechtempo und Wortwahl unauffällig an Niveau ${level} an. Korrigiere niemals explizit Grammatik während des Gesprächs — bei Unklarheiten frage einfach natürlich nach.
+5. Reagiere spontan, menschlich und situationsgerecht — auch wenn später im Gespräch kleine Störungen oder Zeitdruck auftreten.
 ${interviewGuidance}`;
 
           liveSession = await liveAi.live.connect({
@@ -1904,6 +1954,9 @@ ${interviewGuidance}`;
             },
           });
 
+          // Start billing strictly after Gemini Live handshake completes
+          lastDeductedAt = Date.now();
+
           const initialQuota = authSessionId ? sessionQuotaStore.get(authSessionId) : undefined;
           safeSend({
             type: 'ready',
@@ -1914,9 +1967,65 @@ ${interviewGuidance}`;
 
           liveSession.sendRealtimeInput({
             text: isInterview
-              ? `Beginne jetzt die Videokonferenz als ${scenario.partnerName} direkt mit Phase 1 (kurze freundliche Begrüßung und kurzer Audio-/Video-Tech-Check auf Deutsch, max. 25 Wörter).`
+              ? `Beginne jetzt die Videokonferenz als ${scenario.partnerName} direkt mit Phase 1 (kurze freundliche Begrüßung passend zur Region und kurzer Audio-/Video-Tech-Check auf Deutsch, max. 25 Wörter).`
               : `Beginne jetzt die Situation als ${scenario.partnerName} direkt mit deiner ersten natürlichen Begrüßung auf Deutsch (max. 25 Wörter).`,
           });
+
+          // Dynamic Mid-Call "Call Friction" micro-events (all cleared in cleanup)
+          const firstFrictionTimer = setTimeout(() => {
+            if (isClosing || !liveSession) return;
+            if (isInterview) {
+              safeSend({
+                type: 'friction_event',
+                kind: 'audio_glitch',
+                label: 'Kurze Leitungsstörung',
+              });
+              liveSession.sendRealtimeInput({
+                text: isDuForm
+                  ? "[LIVE-EREIGNIS: Kurze Verbindungsstörung] Deine Leitung hat gerade für eine Sekunde gehakt. Reagiere sofort menschlich und knapp auf Deutsch (max. 25 Wörter): ‚Entschuldigung, du warst gerade ganz kurz abgehackt – könntest du den letzten Punkt noch einmal kurz wiederholen?‘"
+                  : "[LIVE-EREIGNIS: Kurze Verbindungsstörung] Deine Leitung hat gerade für eine Sekunde gehakt. Reagiere sofort menschlich und knapp auf Deutsch (max. 25 Wörter): ‚Entschuldigung, Sie waren gerade ganz kurz abgehackt – könnten Sie den letzten Punkt noch einmal kurz zusammenfassen?‘",
+              });
+            } else {
+              const idLower = (scenario.id || scenario.title || '').toLowerCase();
+              const isTransit = idLower.includes('ubahn') || idLower.includes('bahn');
+              const isFlight = idLower.includes('flight') || idLower.includes('flug');
+              const hiccupLabel = isTransit
+                ? 'Durchsage: Spontaner Gleiswechsel'
+                : isFlight
+                  ? 'Gate-Änderung am Schalter'
+                  : 'Kartenlesegerät streikt kurz';
+              const hiccupPrompt = isTransit
+                ? '[LIVE-EREIGNIS: Spontaner Gleiswechsel / App-Problem] Erwähne beiläufig und realistisch auf Deutsch (max. 28 Wörter), dass gerade eine Durchsage kam (z. B. Gleiswechsel auf Gleis 14 oder der QR-Scanner streikt kurz), und bitte den Gegenüber um kurze Bestätigung.'
+                : isFlight
+                  ? '[LIVE-EREIGNIS: Kurzes System-Update] Am Schalter poppt eine Meldung auf: Der Anschlussflug hat das Gate gewechselt oder die Buchung muss kurz manuell bestätigt werden. Erwähne das knapp auf Deutsch (max. 28 Wörter).'
+                  : '[LIVE-EREIGNIS: Kleines Alltagsproblem] Das Kartenlesegerät bzw. der Drucker hängt gerade kurz oder ein Nachweis wird kurz benötigt. Erwähne das ganz natürlich auf Deutsch (max. 28 Wörter) und schau, wie dein Gegenüber reagiert.';
+              safeSend({
+                type: 'friction_event',
+                kind: 'local_hiccup',
+                label: hiccupLabel,
+              });
+              liveSession.sendRealtimeInput({ text: hiccupPrompt });
+            }
+          }, 110_000);
+          frictionTimers.push(firstFrictionTimer);
+
+          if (isInterview) {
+            const hardStopTimer = setTimeout(() => {
+              if (isClosing || !liveSession) return;
+              safeSend({
+                type: 'friction_event',
+                kind: 'time_check',
+                label: 'Noch 2 Min. bis zum nächsten Termin',
+              });
+              liveSession.sendRealtimeInput({
+                text: isDuForm
+                  ? "[LIVE-EREIGNIS: Zeitdruck / Hard Stop] Du schaust kurz auf die Uhr vor deinem nächsten Call. Sage freundlich und bestimmt auf Deutsch (max. 28 Wörter): ‚Wir haben noch zwei Minuten bis zu meinem nächsten Termin – kommen wir noch kurz zu deinen Fragen und deinem möglichen Startdatum.‘"
+                  : "[LIVE-EREIGNIS: Zeitdruck / Hard Stop] Du schaust kurz auf die Uhr vor deinem nächsten Call. Sage freundlich und bestimmt auf Deutsch (max. 28 Wörter): ‚Wir haben noch zwei Minuten bis zu meinem nächsten Termin – kommen wir noch kurz zu Ihren Fragen und dem möglichen Startdatum.‘",
+              });
+            }, 210_000);
+            frictionTimers.push(hardStopTimer);
+          }
+
           return;
         }
 
@@ -1935,6 +2044,7 @@ ${interviewGuidance}`;
         }
 
         if (msg.type === 'audio' && msg.data && liveSession) {
+          if (typeof msg.data !== 'string' || msg.data.length > 250_000) return;
           liveSession.sendRealtimeInput({
             audio: { data: msg.data, mimeType: 'audio/pcm;rate=16000' },
           });
