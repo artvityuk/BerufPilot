@@ -20,7 +20,7 @@ function formatBalanceBadge(seconds: number, planTier: PlanTier): string {
       .toString()
       .padStart(2, '0');
     const s = (safe % 60).toString().padStart(2, '0');
-    return `${m}:${s} Free`;
+    return `${m}:${s} Free · Upgrade`;
   }
   const mins = Math.max(1, Math.ceil(safe / 60));
   return `${mins} Min.`;
@@ -42,7 +42,7 @@ export function TopBar({
     { id: 'progress', label: 'Fortschritt' },
   ];
 
-  const isLow = remainingSeconds <= 60;
+  const isLow = remainingSeconds < 90;
 
   return (
     <header className="sticky top-0 z-30 border-b border-slate-200 bg-white/95 backdrop-blur-sm">
@@ -88,11 +88,13 @@ export function TopBar({
           <button
             type="button"
             onClick={onOpenPaywall}
-            title="Verbleibende Gesprächszeit — Klicken zum Aufladen"
+            title="Verbleibende Gesprächszeit — Klicken zum Aufladen (60 oder 150 Min.)"
             className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-2 font-mono text-xs font-medium tabular-nums transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               isLow
                 ? 'border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100'
-                : 'border-slate-200 bg-slate-50 text-slate-700 hover:border-sky-300 hover:bg-sky-50 hover:text-sky-900'
+                : planTier === 'free'
+                  ? 'border-emerald-300 bg-emerald-50/75 text-emerald-900 hover:bg-emerald-100'
+                  : 'border-slate-200 bg-slate-50 text-slate-700 hover:border-sky-300 hover:bg-sky-50 hover:text-sky-900'
             }`}
           >
             <Clock className="h-3.5 w-3.5 shrink-0" />

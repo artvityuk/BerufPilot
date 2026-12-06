@@ -108,7 +108,13 @@ export default function App() {
   };
 
   const handleStartScenario = (scenario: Scenario) => {
-    if (scenario.isCustom && scenario.category === 'Beruf & Interview' && quota.planTier === 'free') {
+    const hasCustomTailoring =
+      scenario.category === 'Beruf & Interview' &&
+      (Boolean(scenario.isCustom) ||
+        Boolean(cvJobContext.trim()) ||
+        Boolean(scenario.cvJobContext));
+
+    if (hasCustomTailoring && quota.planTier === 'free') {
       if (freeCustomPreviewUsed) {
         openPaywall('custom_job');
         return;
@@ -135,6 +141,16 @@ export default function App() {
   };
 
   const handleStartInstantDemo = () => {
+    const hasCustomTailoring = Boolean(cvJobContext.trim());
+    if (hasCustomTailoring && quota.planTier === 'free') {
+      if (freeCustomPreviewUsed) {
+        openPaywall('custom_job');
+        return;
+      }
+      markCustomPreviewUsed();
+      setFreeCustomPreviewUsed(true);
+    }
+
     const starterScenario = SCENARIOS[0];
     setSimulationMode('voice');
     setActiveScenario({
@@ -227,6 +243,7 @@ export default function App() {
             onChangeCvJobContext={setCvJobContext}
             isFirstVisit={savedSessions.length === 0}
             planTier={quota.planTier}
+            freeCustomPreviewUsed={freeCustomPreviewUsed}
             onStartScenario={handleStartScenario}
             onStartInstantDemo={handleStartInstantDemo}
             onOpenCustomModal={(preset) => setCustomModalPreset(preset ?? 'travel')}

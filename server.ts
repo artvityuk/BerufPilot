@@ -105,6 +105,7 @@ const QUOTA_FILE_PATH = path.resolve(DATA_DIR, 'quotas.json');
 const sessionQuotaStore = new Map<string, SessionQuota>();
 const ipTrialStore = new Map<string, IpTrialRecord>();
 const liveTranscriptStore = new Map<string, StoredTranscriptTurn[]>();
+const consumedZeroQuotaDebriefs = new Set<string>();
 const processedStripeEvents = new Set<string>();
 
 function loadPersistedQuotaStore() {
@@ -115,6 +116,7 @@ function loadPersistedQuotaStore() {
     const parsed = JSON.parse(raw) as {
       sessions?: Record<string, SessionQuota>;
       ipTrials?: Record<string, IpTrialRecord>;
+      processedStripeEvents?: string[];
     };
     const now = Date.now();
     if (parsed.sessions) {
@@ -128,6 +130,13 @@ function loadPersistedQuotaStore() {
       for (const [k, v] of Object.entries(parsed.ipTrials)) {
         if (v && typeof v.remainingSeconds === 'number' && v.resetAt > now) {
           ipTrialStore.set(k, v);
+        }
+      }
+    }
+    if (Array.isArray(parsed.processedStripeEvents)) {
+      for (const evtId of parsed.processedStripeEvents.slice(-5000)) {
+        if (typeof evtId === 'string' && evtId) {
+          processedStripeEvents.add(evtId);
         }
       }
     }
@@ -145,6 +154,7 @@ function savePersistedQuotaStore() {
     const payload = {
       sessions: Object.fromEntries(sessionQuotaStore),
       ipTrials: Object.fromEntries(ipTrialStore),
+      processedStripeEvents: Array.from(processedStripeEvents).slice(-5000),
     };
     fs.writeFileSync(QUOTA_FILE_PATH, JSON.stringify(payload), 'utf8');
   } catch {
@@ -252,19 +262,32 @@ async function creditQuotaSeconds(
   newTier: PlanTier
 ): Promise<void> {
   const existing = sessionQuotaStore.get(targetId);
-  const currentSec = existing ? existing.remainingSeconds : 0;
+  const remoteProfile =
+    !existing && (!targetId.startsWith('bp_') || getValidatedSupabaseBaseUrl())
+      ? await fetchSupabaseProfileQuota(targetId)
+      : null;
+
+  const currentSec = existing
+    ? existing.remainingSeconds
+    : remoteProfile
+      ? remoteProfile.remainingSeconds
+      : 0;
+  const currentTier: PlanTier = existing?.planTier ?? remoteProfile?.planTier ?? 'free';
   const nextSec = currentSec + addSeconds;
   const resolvedTier: PlanTier =
-    existing?.planTier === 'career_pro' || newTier === 'career_pro'
+    currentTier === 'career_pro' || newTier === 'career_pro'
       ? 'career_pro'
       : 'relocation';
+
+  const isSupabaseUser =
+    existing?.isSupabaseUser ?? (Boolean(remoteProfile) || !targetId.startsWith('bp_'));
 
   sessionQuotaStore.set(targetId, {
     remainingSeconds: nextSec,
     planTier: resolvedTier,
     expiresAt: Date.now() + SESSION_TTL_MS,
     ipHash: existing?.ipHash,
-    isSupabaseUser: existing?.isSupabaseUser,
+    isSupabaseUser,
   });
   savePersistedQuotaStore();
   await upsertSupabaseProfileQuota(targetId, nextSec, resolvedTier);
@@ -295,8 +318,17 @@ function pruneBoundedStores() {
       if (i >= excess) break;
     }
   }
-  if (processedStripeEvents.size > 2000) {
-    processedStripeEvents.clear();
+  if (processedStripeEvents.size > 5000) {
+    const excess = processedStripeEvents.size - 5000;
+    let removed = 0;
+    for (const eventId of processedStripeEvents) {
+      processedStripeEvents.delete(eventId);
+      removed += 1;
+      if (removed >= excess) break;
+    }
+  }
+  if (consumedZeroQuotaDebriefs.size > 1000) {
+    consumedZeroQuotaDebriefs.clear();
   }
 }
 
@@ -588,9 +620,9 @@ app.post(
           | undefined;
         const pkg = planTier ? PLAN_PACKAGES[planTier] : undefined;
         const targetId =
-          sessionObj?.metadata?.userId ||
           sessionObj?.client_reference_id ||
-          sessionObj?.metadata?.sessionId;
+          sessionObj?.metadata?.sessionId ||
+          sessionObj?.metadata?.userId;
 
         if (sessionObj?.payment_status !== 'unpaid' && pkg && targetId) {
           await creditQuotaSeconds(targetId, pkg.seconds, planTier!);
@@ -598,8 +630,9 @@ app.post(
       }
 
       if (event.id) {
-        pruneBoundedStores();
         processedStripeEvents.add(event.id);
+        pruneBoundedStores();
+        savePersistedQuotaStore();
       }
 
       res.json({ received: true });
@@ -686,6 +719,63 @@ app.get(
       remainingSeconds: req.authSession!.remainingSeconds,
       planTier: req.authSession!.planTier,
       isSupabaseUser: req.authSession!.isSupabaseUser,
+    });
+  }
+);
+
+// Transfer remaining seconds & tier from an anonymous bp_ guest token into an authenticated Supabase user
+app.post(
+  '/api/auth/transfer-guest',
+  requireAuthAllowZeroQuota,
+  async (req: AuthenticatedRequest, res: Response) => {
+    const authSession = req.authSession!;
+    if (!authSession.isSupabaseUser) {
+      res.status(400).json({ error: 'Transfer erfordert eine angemeldete Sitzung.' });
+      return;
+    }
+
+    const { guestToken } = (req.body || {}) as { guestToken?: string };
+    if (!guestToken || typeof guestToken !== 'string') {
+      res.status(400).json({ error: 'Ungültiges Gast-Token.' });
+      return;
+    }
+
+    const verifiedGuest = await verifyToken(guestToken);
+    if (!verifiedGuest || verifiedGuest.isSupabaseUser || !verifiedGuest.sessionId.startsWith('bp_')) {
+      res.status(400).json({ error: 'Gast-Sitzung nicht gefunden oder bereits abgelaufen.' });
+      return;
+    }
+
+    const guestQuota = sessionQuotaStore.get(verifiedGuest.sessionId);
+    const userQuota = sessionQuotaStore.get(authSession.sessionId);
+    if (!guestQuota || !userQuota) {
+      res.status(404).json({ error: 'Kontingent konnte nicht übertragen werden.' });
+      return;
+    }
+
+    const transferableSeconds = Math.max(0, guestQuota.remainingSeconds);
+    if (transferableSeconds > 0 || guestQuota.planTier !== 'free') {
+      userQuota.remainingSeconds += transferableSeconds;
+      if (guestQuota.planTier === 'career_pro') {
+        userQuota.planTier = 'career_pro';
+      } else if (guestQuota.planTier === 'relocation' && userQuota.planTier === 'free') {
+        userQuota.planTier = 'relocation';
+      }
+      // Zero out the consumed guest session so it cannot be transferred twice
+      guestQuota.remainingSeconds = 0;
+      guestQuota.planTier = 'free';
+      savePersistedQuotaStore();
+      await upsertSupabaseProfileQuota(
+        authSession.sessionId,
+        userQuota.remainingSeconds,
+        userQuota.planTier
+      );
+    }
+
+    res.json({
+      transferredSeconds: transferableSeconds,
+      remainingSeconds: userQuota.remainingSeconds,
+      planTier: userQuota.planTier,
     });
   }
 );
@@ -1234,10 +1324,29 @@ interface EvaluateRequestBody {
   completedObjectiveIds: string[];
 }
 
-const handleDebriefEvaluation = async (req: Request, res: Response) => {
+const handleDebriefEvaluation = async (req: AuthenticatedRequest, res: Response) => {
   try {
     const { scenario, level, liveSessionId, turns = [], completedObjectiveIds = [] } =
       req.body as EvaluateRequestBody;
+
+    const authSession = req.authSession!;
+    const hasCapturedLiveCall =
+      Boolean(liveSessionId) &&
+      liveTranscriptStore.has(liveSessionId!) &&
+      !consumedZeroQuotaDebriefs.has(liveSessionId!);
+
+    if (authSession.remainingSeconds <= 0 && !hasCapturedLiveCall) {
+      res.status(402).json({
+        error: 'Aktive Gesprächsminuten für diese Sitzung aufgebraucht.',
+        remainingSeconds: 0,
+        planTier: authSession.planTier,
+      });
+      return;
+    }
+
+    if (authSession.remainingSeconds <= 0 && liveSessionId && hasCapturedLiveCall) {
+      consumedZeroQuotaDebriefs.add(liveSessionId);
+    }
 
     // Prefer server-captured WebSocket transcript when available and non-empty
     const serverCaptured = liveSessionId ? liveTranscriptStore.get(liveSessionId) : undefined;
@@ -1373,8 +1482,8 @@ Include:
 };
 
 // Deep end-of-call grading available at both /api/simulate/debrief and /api/simulate/evaluate
-app.post('/api/simulate/debrief', requireAuth, heavyAiLimiter, handleDebriefEvaluation);
-app.post('/api/simulate/evaluate', requireAuth, heavyAiLimiter, handleDebriefEvaluation);
+app.post('/api/simulate/debrief', requireAuthAllowZeroQuota, heavyAiLimiter, handleDebriefEvaluation);
+app.post('/api/simulate/evaluate', requireAuthAllowZeroQuota, heavyAiLimiter, handleDebriefEvaluation);
 
 interface TtsRequestBody {
   text: string;
@@ -1543,13 +1652,17 @@ function setupLiveWebSocket(server: http.Server) {
     let isClosing = false;
     let lastDeductedAt = Date.now();
 
-    // Server-side transcript capture for authoritative post-call debrief
+    // Server-side transcript capture & real-time objective tracking
     const serverTranscript: StoredTranscriptTurn[] = [];
     let pendingUserText = '';
     let pendingPartnerText = '';
+    let sessionObjectives: Array<{ id: string; label: string }> = [];
+    const completedObjectiveSet = new Set<string>();
+    let objectiveCheckInFlight = false;
 
-    const flushServerTranscript = () => {
+    const flushServerTranscript = (): boolean => {
       const u = pendingUserText.trim();
+      const hadUserSpeech = Boolean(u);
       if (u) {
         serverTranscript.push({ role: 'user', german: u, timestamp: Date.now() });
         pendingUserText = '';
@@ -1561,6 +1674,58 @@ function setupLiveWebSocket(server: http.Server) {
       }
       pruneBoundedStores();
       liveTranscriptStore.set(liveSessionId, [...serverTranscript]);
+      return hadUserSpeech;
+    };
+
+    const checkLiveObjectives = async () => {
+      if (objectiveCheckInFlight || isClosing) return;
+      const openObjectives = sessionObjectives.filter((o) => !completedObjectiveSet.has(o.id));
+      if (openObjectives.length === 0) return;
+      const recent = serverTranscript.slice(-8);
+      if (!recent.some((t) => t.role === 'user')) return;
+
+      objectiveCheckInFlight = true;
+      try {
+        const dialogueText = recent
+          .map((t) => `${t.role === 'user' ? 'Kandidat/in' : 'Partner'}: ${t.german}`)
+          .join('\n');
+        const objText = openObjectives.map((o) => `- [${o.id}] ${o.label}`).join('\n');
+        const res = await ai.models.generateContent({
+          model: 'gemini-4-hydrogen',
+          contents: `Dialogue:\n${dialogueText}\n\nOpen objectives:\n${objText}`,
+          config: {
+            systemInstruction:
+              'Determine which open German conversation objectives the learner has clearly addressed so far based on the dialogue. Return ONLY the matching objective IDs in completedIds (be fair and accurate — only mark an objective complete when the learner actually spoke about it).',
+            thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                completedIds: { type: Type.ARRAY, items: { type: Type.STRING } },
+              },
+              required: ['completedIds'],
+            },
+          },
+        });
+        const parsed = JSON.parse((res.text ?? '{}').trim()) as { completedIds?: string[] };
+        let changed = false;
+        for (const id of parsed.completedIds ?? []) {
+          if (openObjectives.some((o) => o.id === id) && !completedObjectiveSet.has(id)) {
+            completedObjectiveSet.add(id);
+            changed = true;
+          }
+        }
+        if (changed) {
+          safeSend({
+            type: 'objectives',
+            completedObjectiveIds: Array.from(completedObjectiveSet),
+          });
+        }
+      } catch {
+        // non-blocking objective tracker; ignore transient errors
+      } finally {
+        objectiveCheckInFlight = false;
+      }
     };
 
     const safeSend = (payload: Record<string, unknown>) => {
@@ -1578,17 +1743,15 @@ function setupLiveWebSocket(server: http.Server) {
       clientWs.close(1000, 'Session limit reached');
     }, MAX_LIVE_WS_DURATION_MS);
 
-    // Deduct elapsed seconds every 15s while WebSocket is open (prevents multi-tab bypasses)
+    // Deduct elapsed seconds every 15s while call is active (prevents multi-tab bypasses)
     const quotaMeterInterval = setInterval(() => {
-      if (!authSessionId) return;
-      const now = Date.now();
-      const elapsedSec = Math.max(1, Math.round((now - lastDeductedAt) / 1000));
-      lastDeductedAt = now;
-      const quota = deductSessionSeconds(authSessionId, elapsedSec);
+      if (!authSessionId || !liveSession || isClosing) return;
+      lastDeductedAt = Date.now();
+      const quota = deductSessionSeconds(authSessionId, 15);
       if (!quota) return;
 
       safeSend({
-        type: 'quota',
+        type: 'quota_update',
         remainingSeconds: quota.remainingSeconds,
         planTier: quota.planTier,
       });
@@ -1599,7 +1762,7 @@ function setupLiveWebSocket(server: http.Server) {
           error: 'Aktive Gesprächsminuten aufgebraucht.',
           remainingSeconds: 0,
         });
-        clientWs.close(1008, 'Active minutes exhausted');
+        clientWs.close(4002, 'Quota exhausted');
       }
     }, 15_000);
 
@@ -1634,6 +1797,7 @@ function setupLiveWebSocket(server: http.Server) {
 
         if (msg.type === 'init' && msg.scenario && !liveSession) {
           const { scenario, level = 'B1' } = msg;
+          sessionObjectives = Array.isArray(scenario.objectives) ? scenario.objectives : [];
           const allowedVoices = ['Puck', 'Charon', 'Kore', 'Fenrir', 'Zephyr'];
           const voiceName =
             scenario.voiceName && allowedVoices.includes(scenario.voiceName)
@@ -1717,11 +1881,13 @@ ${interviewGuidance}`;
                   }
                 }
                 if (content?.interrupted) {
-                  flushServerTranscript();
+                  const hadUserSpeech = flushServerTranscript();
+                  if (hadUserSpeech) void checkLiveObjectives();
                   safeSend({ type: 'interrupted' });
                 }
                 if (content?.turnComplete) {
-                  flushServerTranscript();
+                  const hadUserSpeech = flushServerTranscript();
+                  if (hadUserSpeech) void checkLiveObjectives();
                   safeSend({ type: 'turnComplete' });
                 }
               },

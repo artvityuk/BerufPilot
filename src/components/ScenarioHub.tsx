@@ -14,6 +14,7 @@ interface ScenarioHubProps {
   onChangeCvJobContext: (val: string) => void;
   isFirstVisit: boolean;
   planTier: PlanTier;
+  freeCustomPreviewUsed: boolean;
   onStartScenario: (scenario: Scenario) => void;
   onStartInstantDemo: () => void;
   onOpenCustomModal: (preset?: 'interview' | 'travel') => void;
@@ -86,6 +87,7 @@ export function ScenarioHub({
   onChangeCvJobContext,
   isFirstVisit,
   planTier,
+  freeCustomPreviewUsed,
   onStartScenario,
   onStartInstantDemo,
   onOpenCustomModal,
@@ -288,6 +290,21 @@ export function ScenarioHub({
                 </button>
               )}
             </div>
+            {planTier === 'free' && freeCustomPreviewUsed && (
+              <div className="mt-2.5 flex items-center justify-between gap-3 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+                <span className="inline-flex items-center gap-1.5">
+                  <Lock className="h-3.5 w-3.5 shrink-0" />
+                  <span>Kostenlose Stellen- &amp; Lebenslauf-Anpassung bereits genutzt.</span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => onOpenPaywall('custom_job')}
+                  className="font-semibold text-amber-950 underline cursor-pointer whitespace-nowrap shrink-0"
+                >
+                  Unbegrenzt freischalten
+                </button>
+              </div>
+            )}
             <textarea
               id="hub-cv-context"
               rows={3}

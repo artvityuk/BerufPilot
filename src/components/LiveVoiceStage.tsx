@@ -6,6 +6,9 @@ import {
   BookmarkCheck,
   Captions,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Circle,
   ClipboardCheck,
   Clock,
   FileText,
@@ -48,6 +51,7 @@ import {
   authFetch,
   ensureSessionToken,
   getWsAuthProtocols,
+  syncAuthQuota,
   updateAuthQuota,
 } from '../utils/authClient.ts';
 import {
@@ -131,9 +135,12 @@ export function LiveVoiceStage({
   );
   const [isRefreshingHints, setIsRefreshingHints] = useState(false);
 
-  // Post-call HR Debrief state
+  // Live objectives progress & Post-call HR Debrief state
+  const [completedObjectiveIds, setCompletedObjectiveIds] = useState<string[]>([]);
+  const [showObjectivesPanel, setShowObjectivesPanel] = useState(true);
   const [isEvaluating, setIsEvaluating] = useState(false);
   const [debriefLocked, setDebriefLocked] = useState(false);
+  const [wasQuotaCutoff, setWasQuotaCutoff] = useState(false);
   const [evaluation, setEvaluation] = useState<SessionEvaluation | null>(null);
   const [recordedTurns, setRecordedTurns] = useState<ChatTurn[]>([]);
   const [playingReplayKey, setPlayingReplayKey] = useState<string | null>(null);
@@ -168,10 +175,15 @@ export function LiveVoiceStage({
   const userSpokeInTurnRef = useRef<boolean>(false);
   const createdAudioUrlsRef = useRef<string[]>([]);
 
-  // Replay audio refs & hint fetch cancellation
+  // Replay audio refs, hint cancellation & resilient connection retry state
   const replayAudioElRef = useRef<HTMLAudioElement | null>(null);
   const hintsAbortRef = useRef<AbortController | null>(null);
   const repeatTimerRef = useRef<number | null>(null);
+  const retryTimerRef = useRef<number | null>(null);
+  const hasEndedRef = useRef(false);
+  const hasReachedLiveRef = useRef(false);
+  const connectionAttemptRef = useRef(0);
+  const isUnmountedRef = useRef(false);
 
   useEffect(() => {
     isMutedRef.current = isMuted;
@@ -405,7 +417,305 @@ export function LiveVoiceStage({
     };
   }, []);
 
-  const startLiveEncounter = useCallback(async () => {
+  const connectLiveAttempt = useCallback(
+    async (attempt: number) => {
+      if (isUnmountedRef.current || hasEndedRef.current) return;
+      connectionAttemptRef.current = attempt;
+      hasReachedLiveRef.current = false;
+      setErrorMessage(null);
+      setSessionState('connecting');
+
+      const scheduleSilentRetry = () => {
+        if (isUnmountedRef.current || hasEndedRef.current || attempt !== 1) return false;
+        teardownMediaAndSocket();
+        setSessionState('connecting');
+        if (retryTimerRef.current) {
+          window.clearTimeout(retryTimerRef.current);
+        }
+        retryTimerRef.current = window.setTimeout(() => {
+          retryTimerRef.current = null;
+          if (!isUnmountedRef.current && !hasEndedRef.current) {
+            void connectLiveAttempt(2);
+          }
+        }, 450);
+        return true;
+      };
+
+      try {
+        // Wait for quota sync & valid token BEFORE initiating WebSocket handshake
+        const quotaSnapshot = await syncAuthQuota();
+        const token = await ensureSessionToken();
+        if (isUnmountedRef.current || hasEndedRef.current) return;
+
+        if (quotaSnapshot.remainingSeconds <= 0) {
+          onQuotaExhausted('quota_exhausted');
+          throw new Error(
+            'Ihre Gesprächsminuten sind aufgebraucht. Laden Sie Minuten auf, um fortzufahren.'
+          );
+        }
+
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+          throw new Error('Ihr Browser unterstützt keine Echtzeit-Mikrofonaufnahme.');
+        }
+
+        const stream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          },
+        });
+        if (isUnmountedRef.current || hasEndedRef.current) {
+          stream.getTracks().forEach((t) => t.stop());
+          return;
+        }
+        mediaStreamRef.current = stream;
+
+        const inputCtx = new AudioContext({ sampleRate: 16000 });
+        const outputCtx = new AudioContext({ sampleRate: 24000 });
+        await inputCtx.resume();
+        await outputCtx.resume();
+        inputAudioCtxRef.current = inputCtx;
+        outputAudioCtxRef.current = outputCtx;
+
+        const outputChain = createInPersonVoiceOutputNode(outputCtx, isInPersonScene);
+        voiceOutputNodeRef.current = outputChain;
+
+        const analyser = outputCtx.createAnalyser();
+        analyser.fftSize = 256;
+        analyser.smoothingTimeConstant = 0.5;
+        analyser.connect(outputChain.input);
+        voiceAnalyserRef.current = analyser;
+
+        const ambienceKind = getAmbienceKind(scenario.id, scenario.category);
+        const ambience = startRoomAmbience(outputCtx, ambienceKind);
+        ambience.setMuted(!roomAudioEnabled);
+        ambienceRef.current = ambience;
+
+        const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+        const ws = new WebSocket(
+          `${proto}//${window.location.host}/api/live`,
+          getWsAuthProtocols(token)
+        );
+        wsRef.current = ws;
+
+        ws.onopen = () => {
+          if (wsRef.current !== ws) return;
+          ws.send(
+            JSON.stringify({
+              type: 'init',
+              level,
+              scenario: {
+                title: scenario.title,
+                category: scenario.category,
+                location: scenario.location,
+                partnerName: scenario.partnerName,
+                partnerRole: scenario.partnerRole,
+                register: scenario.register,
+                voiceName: scenario.voiceName,
+                briefing: scenario.briefing,
+                objectives: scenario.objectives,
+                customContext: scenario.customContext,
+                cvJobContext: scenario.cvJobContext,
+                strictness: scenario.strictness,
+                companyName: scenario.companyName,
+              },
+            })
+          );
+        };
+
+        ws.onmessage = (event) => {
+          if (wsRef.current !== ws) return;
+          try {
+            const msg = JSON.parse(event.data as string) as {
+              type: string;
+              data?: string;
+              text?: string;
+              error?: string;
+              liveSessionId?: string;
+              remainingSeconds?: number;
+              planTier?: PlanTier;
+              completedObjectiveIds?: string[];
+              turns?: Array<{ role: 'partner' | 'user'; german: string; timestamp?: number }>;
+            };
+
+            if (msg.type === 'ready') {
+              hasReachedLiveRef.current = true;
+              if (msg.liveSessionId) {
+                liveSessionIdRef.current = msg.liveSessionId;
+              }
+              if (typeof msg.remainingSeconds === 'number') {
+                setLiveBalanceSeconds(msg.remainingSeconds);
+                updateAuthQuota(msg.remainingSeconds, msg.planTier);
+              }
+              setSessionState('live');
+              const source = inputCtx.createMediaStreamSource(stream);
+              const processor = inputCtx.createScriptProcessor(4096, 1, 1);
+              sourceNodeRef.current = source;
+              processorRef.current = processor;
+
+              processor.onaudioprocess = (e) => {
+                if (isMutedRef.current) {
+                  setMicLevel(0);
+                  return;
+                }
+                const channel = e.inputBuffer.getChannelData(0);
+                const rms = computeRms(channel);
+                setMicLevel(Math.min(1, rms * 8));
+
+                // Capture resampled 16kHz audio for Replay Moments
+                const resampled = resampleFloat32(channel, inputCtx.sampleRate, 16000);
+                const copy = new Float32Array(resampled.length);
+                copy.set(resampled);
+
+                if (userSpokeInTurnRef.current) {
+                  if (pendingUserChunksRef.current.length < 240) {
+                    pendingUserChunksRef.current.push(copy);
+                  }
+                } else {
+                  preRollChunksRef.current.push(copy);
+                  if (preRollChunksRef.current.length > 6) {
+                    preRollChunksRef.current.shift();
+                  }
+                  const speechDetected =
+                    rms >= 0.015 || pendingInputRef.current.trim().length > 0;
+                  if (speechDetected && !isPartnerSpeakingRef.current) {
+                    userSpokeInTurnRef.current = true;
+                    pendingUserChunksRef.current.push(...preRollChunksRef.current);
+                    preRollChunksRef.current = [];
+                  }
+                }
+
+                if (ws.readyState === WebSocket.OPEN) {
+                  const encoded = float32ToResampledInt16Base64(
+                    channel,
+                    inputCtx.sampleRate,
+                    16000
+                  );
+                  ws.send(JSON.stringify({ type: 'audio', data: encoded }));
+                }
+              };
+
+              source.connect(processor);
+              processor.connect(inputCtx.destination);
+            } else if (msg.type === 'objectives' && Array.isArray(msg.completedObjectiveIds)) {
+              setCompletedObjectiveIds(msg.completedObjectiveIds);
+            } else if (msg.type === 'quota_update' || msg.type === 'quota') {
+              if (typeof msg.remainingSeconds === 'number') {
+                setLiveBalanceSeconds(msg.remainingSeconds);
+                updateAuthQuota(msg.remainingSeconds, msg.planTier);
+              }
+            } else if (msg.type === 'quota_exhausted') {
+              setLiveBalanceSeconds(0);
+              updateAuthQuota(0, msg.planTier);
+              void handleEndAndEvaluate(true);
+            } else if (msg.type === 'audio' && msg.data) {
+              playPcmChunk(msg.data);
+            } else if (msg.type === 'interrupted') {
+              stopScheduledPlayback();
+              flushSilentTurns();
+            } else if (msg.type === 'inputTranscript' && msg.text) {
+              pendingInputRef.current += ` ${msg.text}`;
+              if (!userSpokeInTurnRef.current && preRollChunksRef.current.length > 0) {
+                userSpokeInTurnRef.current = true;
+                pendingUserChunksRef.current.push(...preRollChunksRef.current);
+                preRollChunksRef.current = [];
+              }
+            } else if (msg.type === 'outputTranscript' && msg.text) {
+              pendingOutputRef.current += ` ${msg.text}`;
+              const liveText = pendingOutputRef.current.trim();
+              lastPartnerUtteranceRef.current = liveText;
+              setLiveCaptionText(liveText);
+            } else if (msg.type === 'turnComplete') {
+              flushSilentTurns();
+            } else if (msg.type === 'transcript') {
+              if (msg.liveSessionId) {
+                liveSessionIdRef.current = msg.liveSessionId;
+              }
+              if (Array.isArray(msg.turns)) {
+                serverTranscriptRef.current = msg.turns;
+              }
+              if (transcriptResolveRef.current) {
+                transcriptResolveRef.current();
+                transcriptResolveRef.current = null;
+              }
+            } else if (msg.type === 'error') {
+              if (!hasReachedLiveRef.current && scheduleSilentRetry()) return;
+              setErrorMessage(msg.error || 'Verbindungsfehler beim Live-Gespräch.');
+              setSessionState('error');
+              teardownMediaAndSocket();
+            } else if (msg.type === 'closed') {
+              flushSilentTurns();
+            }
+          } catch {
+            // ignore malformed frames
+          }
+        };
+
+        ws.onclose = (closeEvent) => {
+          if (wsRef.current !== ws) return;
+          if (closeEvent.code === 4002) {
+            setLiveBalanceSeconds(0);
+            updateAuthQuota(0);
+            void handleEndAndEvaluate(true);
+            return;
+          }
+          if (!hasReachedLiveRef.current && !hasEndedRef.current) {
+            if (scheduleSilentRetry()) return;
+            setErrorMessage('Audio-Verbindung konnte nicht aufgebaut werden.');
+            setSessionState('error');
+            teardownMediaAndSocket();
+          }
+        };
+
+        ws.onerror = () => {
+          if (wsRef.current !== ws) return;
+          if (!hasReachedLiveRef.current && !hasEndedRef.current) {
+            if (scheduleSilentRetry()) return;
+            setErrorMessage('Audio-Verbindung konnte nicht aufgebaut werden.');
+            setSessionState('error');
+            teardownMediaAndSocket();
+          }
+        };
+      } catch (err) {
+        const isPermissionErr =
+          err instanceof DOMException &&
+          (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError');
+        const isQuotaErr =
+          err instanceof Error && err.message.includes('Gesprächsminuten sind aufgebraucht');
+
+        if (!isPermissionErr && !isQuotaErr && scheduleSilentRetry()) {
+          return;
+        }
+
+        setErrorMessage(
+          err instanceof Error
+            ? err.message
+            : 'Mikrofon konnte nicht aktiviert werden. Bitte prüfen Sie die Berechtigung.'
+        );
+        setSessionState('error');
+        teardownMediaAndSocket();
+      }
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [
+      flushSilentTurns,
+      isInPersonScene,
+      level,
+      onQuotaExhausted,
+      playPcmChunk,
+      roomAudioEnabled,
+      scenario,
+      stopScheduledPlayback,
+      teardownMediaAndSocket,
+    ]
+  );
+
+  const startLiveEncounter = useCallback(() => {
+    if (retryTimerRef.current) {
+      window.clearTimeout(retryTimerRef.current);
+      retryTimerRef.current = null;
+    }
     stopReplayPlayback();
     teardownMediaAndSocket();
     revokeAllAudioUrls();
@@ -413,6 +723,8 @@ export function LiveVoiceStage({
     setErrorMessage(null);
     setEvaluation(null);
     setDebriefLocked(false);
+    setWasQuotaCutoff(false);
+    setCompletedObjectiveIds([]);
     setRecordedTurns([]);
     setCallSeconds(0);
     setLiveCaptionText('');
@@ -430,240 +742,19 @@ export function LiveVoiceStage({
     pendingUserChunksRef.current = [];
     preRollChunksRef.current = [];
     userSpokeInTurnRef.current = false;
-    setSessionState('connecting');
+    hasEndedRef.current = false;
 
-    try {
-      if (remainingSeconds <= 0) {
-        onQuotaExhausted('quota_exhausted');
-        throw new Error(
-          'Ihre Gesprächsminuten sind aufgebraucht. Laden Sie Minuten auf, um fortzufahren.'
-        );
-      }
-
-      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-        throw new Error('Ihr Browser unterstützt keine Echtzeit-Mikrofonaufnahme.');
-      }
-
-      const token = await ensureSessionToken();
-
-      const stream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-        },
-      });
-      mediaStreamRef.current = stream;
-
-      const inputCtx = new AudioContext({ sampleRate: 16000 });
-      const outputCtx = new AudioContext({ sampleRate: 24000 });
-      await inputCtx.resume();
-      await outputCtx.resume();
-      inputAudioCtxRef.current = inputCtx;
-      outputAudioCtxRef.current = outputCtx;
-
-      const outputChain = createInPersonVoiceOutputNode(outputCtx, isInPersonScene);
-      voiceOutputNodeRef.current = outputChain;
-
-      const analyser = outputCtx.createAnalyser();
-      analyser.fftSize = 256;
-      analyser.smoothingTimeConstant = 0.5;
-      analyser.connect(outputChain.input);
-      voiceAnalyserRef.current = analyser;
-
-      const ambienceKind = getAmbienceKind(scenario.id, scenario.category);
-      const ambience = startRoomAmbience(outputCtx, ambienceKind);
-      ambience.setMuted(!roomAudioEnabled);
-      ambienceRef.current = ambience;
-
-      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const ws = new WebSocket(
-        `${proto}//${window.location.host}/api/live`,
-        getWsAuthProtocols(token)
-      );
-      wsRef.current = ws;
-
-      ws.onopen = () => {
-        ws.send(
-          JSON.stringify({
-            type: 'init',
-            level,
-            scenario: {
-              title: scenario.title,
-              category: scenario.category,
-              location: scenario.location,
-              partnerName: scenario.partnerName,
-              partnerRole: scenario.partnerRole,
-              register: scenario.register,
-              voiceName: scenario.voiceName,
-              briefing: scenario.briefing,
-              objectives: scenario.objectives,
-              customContext: scenario.customContext,
-              cvJobContext: scenario.cvJobContext,
-              strictness: scenario.strictness,
-              companyName: scenario.companyName,
-            },
-          })
-        );
-      };
-
-      ws.onmessage = (event) => {
-        try {
-          const msg = JSON.parse(event.data as string) as {
-            type: string;
-            data?: string;
-            text?: string;
-            error?: string;
-            liveSessionId?: string;
-            remainingSeconds?: number;
-            planTier?: PlanTier;
-            turns?: Array<{ role: 'partner' | 'user'; german: string; timestamp?: number }>;
-          };
-
-          if (msg.type === 'ready') {
-            if (msg.liveSessionId) {
-              liveSessionIdRef.current = msg.liveSessionId;
-            }
-            if (typeof msg.remainingSeconds === 'number') {
-              setLiveBalanceSeconds(msg.remainingSeconds);
-              updateAuthQuota(msg.remainingSeconds, msg.planTier);
-            }
-            setSessionState('live');
-            const source = inputCtx.createMediaStreamSource(stream);
-            const processor = inputCtx.createScriptProcessor(4096, 1, 1);
-            sourceNodeRef.current = source;
-            processorRef.current = processor;
-
-            processor.onaudioprocess = (e) => {
-              if (isMutedRef.current) {
-                setMicLevel(0);
-                return;
-              }
-              const channel = e.inputBuffer.getChannelData(0);
-              const rms = computeRms(channel);
-              setMicLevel(Math.min(1, rms * 8));
-
-              // Capture resampled 16kHz audio for Replay Moments
-              const resampled = resampleFloat32(channel, inputCtx.sampleRate, 16000);
-              const copy = new Float32Array(resampled.length);
-              copy.set(resampled);
-
-              if (userSpokeInTurnRef.current) {
-                // Cap single turn capture around 60 seconds (~240 chunks at 4096/16kHz)
-                if (pendingUserChunksRef.current.length < 240) {
-                  pendingUserChunksRef.current.push(copy);
-                }
-              } else {
-                // Keep small ~1.5s pre-roll while waiting for speech onset
-                preRollChunksRef.current.push(copy);
-                if (preRollChunksRef.current.length > 6) {
-                  preRollChunksRef.current.shift();
-                }
-                const speechDetected =
-                  rms >= 0.015 || pendingInputRef.current.trim().length > 0;
-                if (speechDetected && !isPartnerSpeakingRef.current) {
-                  userSpokeInTurnRef.current = true;
-                  pendingUserChunksRef.current.push(...preRollChunksRef.current);
-                  preRollChunksRef.current = [];
-                }
-              }
-
-              if (ws.readyState === WebSocket.OPEN) {
-                const encoded = float32ToResampledInt16Base64(
-                  channel,
-                  inputCtx.sampleRate,
-                  16000
-                );
-                ws.send(JSON.stringify({ type: 'audio', data: encoded }));
-              }
-            };
-
-            source.connect(processor);
-            processor.connect(inputCtx.destination);
-          } else if (msg.type === 'quota') {
-            if (typeof msg.remainingSeconds === 'number') {
-              setLiveBalanceSeconds(msg.remainingSeconds);
-              updateAuthQuota(msg.remainingSeconds, msg.planTier);
-            }
-          } else if (msg.type === 'quota_exhausted') {
-            setLiveBalanceSeconds(0);
-            updateAuthQuota(0, msg.planTier);
-            void handleEndAndEvaluate(true);
-            onQuotaExhausted('quota_exhausted');
-          } else if (msg.type === 'audio' && msg.data) {
-            playPcmChunk(msg.data);
-          } else if (msg.type === 'interrupted') {
-            stopScheduledPlayback();
-            flushSilentTurns();
-          } else if (msg.type === 'inputTranscript' && msg.text) {
-            pendingInputRef.current += ` ${msg.text}`;
-            if (!userSpokeInTurnRef.current && preRollChunksRef.current.length > 0) {
-              userSpokeInTurnRef.current = true;
-              pendingUserChunksRef.current.push(...preRollChunksRef.current);
-              preRollChunksRef.current = [];
-            }
-          } else if (msg.type === 'outputTranscript' && msg.text) {
-            pendingOutputRef.current += ` ${msg.text}`;
-            const liveText = pendingOutputRef.current.trim();
-            lastPartnerUtteranceRef.current = liveText;
-            setLiveCaptionText(liveText);
-          } else if (msg.type === 'turnComplete') {
-            flushSilentTurns();
-          } else if (msg.type === 'transcript') {
-            if (msg.liveSessionId) {
-              liveSessionIdRef.current = msg.liveSessionId;
-            }
-            if (Array.isArray(msg.turns)) {
-              serverTranscriptRef.current = msg.turns;
-            }
-            if (transcriptResolveRef.current) {
-              transcriptResolveRef.current();
-              transcriptResolveRef.current = null;
-            }
-          } else if (msg.type === 'error') {
-            setErrorMessage(msg.error || 'Verbindungsfehler beim Live-Gespräch.');
-            setSessionState('error');
-            teardownMediaAndSocket();
-          } else if (msg.type === 'closed') {
-            flushSilentTurns();
-          }
-        } catch {
-          // ignore malformed frames
-        }
-      };
-
-      ws.onerror = () => {
-        setErrorMessage('Audio-Verbindung konnte nicht aufgebaut werden.');
-        setSessionState('error');
-        teardownMediaAndSocket();
-      };
-    } catch (err) {
-      setErrorMessage(
-        err instanceof Error
-          ? err.message
-          : 'Mikrofon konnte nicht aktiviert werden. Bitte prüfen Sie die Berechtigung.'
-      );
-      setSessionState('error');
-      teardownMediaAndSocket();
-    }
-  }, [
-    flushSilentTurns,
-    isInPersonScene,
-    level,
-    onQuotaExhausted,
-    playPcmChunk,
-    remainingSeconds,
-    revokeAllAudioUrls,
-    roomAudioEnabled,
-    scenario,
-    stopReplayPlayback,
-    stopScheduledPlayback,
-    teardownMediaAndSocket,
-  ]);
+    void connectLiveAttempt(1);
+  }, [connectLiveAttempt, revokeAllAudioUrls, scenario, stopReplayPlayback, teardownMediaAndSocket]);
 
   useEffect(() => {
+    isUnmountedRef.current = false;
     startLiveEncounter();
     return () => {
+      isUnmountedRef.current = true;
+      if (retryTimerRef.current) {
+        window.clearTimeout(retryTimerRef.current);
+      }
       if (repeatTimerRef.current) {
         window.clearTimeout(repeatTimerRef.current);
       }
@@ -702,6 +793,15 @@ export function LiveVoiceStage({
   };
 
   const handleEndAndEvaluate = async (quotaCutoff = false) => {
+    if (hasEndedRef.current) return;
+    hasEndedRef.current = true;
+    if (retryTimerRef.current) {
+      window.clearTimeout(retryTimerRef.current);
+      retryTimerRef.current = null;
+    }
+    if (quotaCutoff) {
+      setWasQuotaCutoff(true);
+    }
     flushSilentTurns();
 
     const ws = wsRef.current;
@@ -754,7 +854,7 @@ export function LiveVoiceStage({
         scenarioTitle: scenario.title,
         category: scenario.category,
         level,
-        completedObjectives: evalData ? scenario.objectives.length : Math.min(1, scenario.objectives.length),
+        completedObjectives: completedObjectiveIds.length,
         totalObjectives: scenario.objectives.length,
         turnCount: Math.max(1, userTurnCount),
         timestamp: Date.now(),
@@ -767,12 +867,6 @@ export function LiveVoiceStage({
       if (quotaCutoff) {
         setDebriefLocked(true);
       }
-      return;
-    }
-
-    if (quotaCutoff && planTier === 'free') {
-      persistSession(undefined);
-      setDebriefLocked(true);
       return;
     }
 
@@ -792,7 +886,7 @@ export function LiveVoiceStage({
           level,
           liveSessionId: liveSessionIdRef.current ?? undefined,
           turns: capturedTurns.map((t) => ({ role: t.role, german: t.german })),
-          completedObjectiveIds: [],
+          completedObjectiveIds,
         }),
       });
       if (res.status === 402) {
@@ -866,9 +960,7 @@ export function LiveVoiceStage({
 
   const statusLabel =
     sessionState === 'connecting'
-      ? isInPersonScene
-        ? 'Szene wird betreten…'
-        : 'Videocall wird aufgebaut…'
+      ? 'Verbindung wird hergestellt…'
       : sessionState === 'live'
         ? isPartnerSpeaking
           ? `${scenario.partnerName} spricht…`
@@ -1048,8 +1140,68 @@ export function LiveVoiceStage({
             </div>
           </div>
 
-          {/* Center Speaker Stage + Self-View Tile + Optional Live Captions */}
+          {/* Center Speaker Stage + Objectives Checklist + Self-View Tile + Optional Live Captions */}
           <div className="relative z-10 flex flex-1 flex-col items-center justify-center px-6 py-6 text-center">
+            {/* Collapsible Top-Right Call Objectives Checklist ("Gesprächsziele") */}
+            {scenario.objectives.length > 0 && !showNotesDrawer && (
+              <div
+                aria-label="Gesprächsziele"
+                className="mb-5 w-full max-w-xs text-left lg:mb-0 lg:absolute lg:top-3 lg:right-6 z-20"
+              >
+                <div className="overflow-hidden rounded-xl border border-white/15 bg-slate-900/85 backdrop-blur-md shadow-lg">
+                  <button
+                    type="button"
+                    onClick={() => setShowObjectivesPanel((v) => !v)}
+                    className="flex w-full items-center justify-between gap-3 px-3.5 py-2.5 text-xs font-medium text-white hover:bg-white/5 transition-colors cursor-pointer"
+                  >
+                    <span className="inline-flex items-center gap-2">
+                      <span
+                        className={`h-2 w-2 rounded-full ${
+                          completedObjectiveIds.length === scenario.objectives.length
+                            ? 'bg-emerald-400'
+                            : 'bg-sky-400'
+                        }`}
+                      />
+                      <span>Gesprächsziele</span>
+                    </span>
+                    <span className="inline-flex items-center gap-1.5 font-mono text-[11px] tabular-nums text-slate-300">
+                      <span>
+                        {completedObjectiveIds.length}/{scenario.objectives.length} Ziele erreicht
+                      </span>
+                      {showObjectivesPanel ? (
+                        <ChevronUp className="h-3.5 w-3.5 text-slate-400" />
+                      ) : (
+                        <ChevronDown className="h-3.5 w-3.5 text-slate-400" />
+                      )}
+                    </span>
+                  </button>
+
+                  {showObjectivesPanel && (
+                    <ul className="space-y-2 border-t border-white/10 px-3.5 py-2.5">
+                      {scenario.objectives.map((obj) => {
+                        const done = completedObjectiveIds.includes(obj.id);
+                        return (
+                          <li
+                            key={obj.id}
+                            className={`flex items-start gap-2 text-[11px] leading-snug transition-colors ${
+                              done ? 'text-emerald-200 font-medium' : 'text-slate-300'
+                            }`}
+                          >
+                            {done ? (
+                              <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                            ) : (
+                              <Circle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-slate-500" />
+                            )}
+                            <span>{obj.label}</span>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
+                </div>
+              </div>
+            )}
+
             <div className="relative">
               <div
                 aria-hidden="true"
@@ -1450,6 +1602,27 @@ export function LiveVoiceStage({
             </div>
           ) : evaluation ? (
             <div className="mt-6 space-y-8">
+              {wasQuotaCutoff && planTier === 'free' && (
+                <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-amber-200 bg-amber-50/70 px-4 py-3.5 text-xs text-amber-950">
+                  <div>
+                    <p className="font-semibold">
+                      Ihre 4 kostenlosen Testminuten wurden genutzt — hier ist Ihre HR-Auswertung
+                    </p>
+                    <p className="mt-0.5 text-amber-900">
+                      Ihr Register-Check und Ihre ersten Formulierungs-Upgrades stehen sofort bereit. Schalten Sie alle Satzbau-Checks &amp; +60–150 Gesprächsminuten frei.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => onQuotaExhausted('debrief_locked')}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-sky-700 px-3.5 py-2 text-xs font-medium text-white hover:bg-sky-800 whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <Lock className="h-3.5 w-3.5" />
+                    <span>Minuten &amp; Vollanalyse freischalten</span>
+                  </button>
+                </div>
+              )}
+
               {/* Top Diagnostic Row: Register Check + Filler Words */}
               {(evaluation.registerCheck || evaluation.fillerWordCheck) && (
                 <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
@@ -1541,20 +1714,7 @@ export function LiveVoiceStage({
                 </div>
               )}
 
-              {evaluation.grammarWordOrderNotes && evaluation.grammarWordOrderNotes.length > 0 && (
-                <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4">
-                  <h3 className="text-xs font-semibold text-slate-900">
-                    Satzbau &amp; Grammatik-Checks (Hauptsatz / Nebensatz &amp; Fälle)
-                  </h3>
-                  <ul className="mt-2.5 space-y-1.5 text-xs leading-relaxed text-slate-700">
-                    {evaluation.grammarWordOrderNotes.map((note, idx) => (
-                      <li key={idx}>• {note}</li>
-                    ))}
-                  </ul>
-                </div>
-              )}
-
-              {/* Phrasing Upgrades & Replay Moments */}
+              {/* Phrasing Upgrades & Replay Moments (Free tier sees first 1–2 upgrades clearly) */}
               {evaluation.phrasingUpgrades && evaluation.phrasingUpgrades.length > 0 && (
                 <div className="border-t border-slate-200 pt-6">
                   <div className="flex flex-wrap items-baseline justify-between gap-2">
@@ -1567,7 +1727,10 @@ export function LiveVoiceStage({
                   </div>
 
                   <div className="mt-4 space-y-4">
-                    {evaluation.phrasingUpgrades.map((upgrade, idx) => {
+                    {(planTier === 'free'
+                      ? evaluation.phrasingUpgrades.slice(0, 2)
+                      : evaluation.phrasingUpgrades
+                    ).map((upgrade, idx) => {
                       const matchedUserTurn =
                         recordedUserTurns[upgrade.turnIndex] ?? recordedUserTurns[idx];
                       const userKey = `user-${idx}`;
@@ -1654,6 +1817,56 @@ export function LiveVoiceStage({
                     })}
                   </div>
                 </div>
+              )}
+
+              {/* Deeper Grammar Insights (Visible for paid tiers, blurred/locked preview on free tier) */}
+              {evaluation.grammarWordOrderNotes && evaluation.grammarWordOrderNotes.length > 0 && (
+                planTier === 'free' ? (
+                  <div className="relative overflow-hidden rounded-xl border border-slate-200 bg-slate-50/70 p-5">
+                    <div
+                      aria-hidden="true"
+                      className="select-none pointer-events-none blur-[5px] opacity-75 space-y-2.5"
+                    >
+                      <h3 className="text-xs font-semibold text-slate-900">
+                        Satzbau &amp; Grammatik-Checks (Hauptsatz / Nebensatz &amp; Fälle)
+                      </h3>
+                      <ul className="space-y-1.5 text-xs leading-relaxed text-slate-700">
+                        {evaluation.grammarWordOrderNotes.map((note, idx) => (
+                          <li key={idx}>• {note}</li>
+                        ))}
+                      </ul>
+                    </div>
+
+                    <div className="absolute inset-0 flex flex-col items-center justify-center bg-white/70 p-6 text-center backdrop-blur-[2px]">
+                      <div className="inline-flex items-center gap-1.5 text-xs font-semibold text-sky-800">
+                        <Lock className="h-3.5 w-3.5" />
+                        <span>Tiefergehende Grammatik- &amp; Satzbau-Analyse</span>
+                      </div>
+                      <p className="mt-1 max-w-md text-xs text-slate-700">
+                        Schalten Sie alle Hauptsatz-/Nebensatz-Korrekturen, Fall-Analysen und weitere Gesprächsminuten frei.
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => onQuotaExhausted('debrief_locked')}
+                        className="mt-3 inline-flex items-center gap-2 rounded-lg bg-sky-700 px-4 py-2 text-xs font-medium text-white hover:bg-sky-800 cursor-pointer"
+                      >
+                        <Lock className="h-3.5 w-3.5" />
+                        <span>Alle Grammatik-Insights freischalten</span>
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4">
+                    <h3 className="text-xs font-semibold text-slate-900">
+                      Satzbau &amp; Grammatik-Checks (Hauptsatz / Nebensatz &amp; Fälle)
+                    </h3>
+                    <ul className="mt-2.5 space-y-1.5 text-xs leading-relaxed text-slate-700">
+                      {evaluation.grammarWordOrderNotes.map((note, idx) => (
+                        <li key={idx}>• {note}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )
               )}
 
               {/* VocabularyDeck Bridge: Save Learned Interview Phrases */}
