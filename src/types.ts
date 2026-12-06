@@ -10,6 +10,7 @@ export type PaywallReason =
   | 'quota_exhausted'
   | 'custom_job'
   | 'challenging_mode'
+  | 'panel_mode'
   | 'debrief_locked'
   | 'top_up';
 
@@ -19,6 +20,8 @@ export type ScenarioCategory =
   | 'Behörden & Alltag';
 
 export type VoiceName = 'Kore' | 'Charon' | 'Puck' | 'Fenrir' | 'Zephyr';
+
+export type PanelSpeakerId = 'hr' | 'lead';
 
 export interface ScenarioObjective {
   id: string;
@@ -36,6 +39,53 @@ export interface FaceLandmarks {
   mouth: { x: number; y: number; width: number };
   chinY: number;
   zoom?: number;
+}
+
+export interface NegotiationDealState {
+  salaryEuro: number;
+  targetSalaryEuro: number;
+  vacationDays: number;
+  targetVacationDays: number;
+  remoteDays: number;
+  targetRemoteDays: number;
+  overtimeRule: 'abgegolten' | 'freizeitausgleich';
+  won: boolean;
+  summaryNote?: string;
+}
+
+export interface ScreenSharePayload {
+  title: string;
+  mode: 'cv' | 'case';
+  subtitle: string;
+  body: string;
+  bullets: string[];
+}
+
+export interface ShadowEvaluation {
+  score: number;
+  spokenTranscript: string;
+  accuracyNote: string;
+  cadenceNote: string;
+}
+
+export interface CoachPromoCode {
+  code: string;
+  coachOrg: string;
+  planTier: Exclude<PlanTier, 'free'>;
+  seatsTotal: number;
+  seatsRemaining: number;
+  createdAt: number;
+}
+
+export interface CoachAssignment {
+  id: string;
+  clientName: string;
+  scenarioTitle: string;
+  companyName?: string;
+  level: CefrLevel;
+  register: 'Sie-Form' | 'Du-Form';
+  customContext?: string;
+  createdAt: number;
 }
 
 export interface Scenario {
@@ -64,6 +114,14 @@ export interface Scenario {
   companyName?: string;
   callerBadge?: string;
   topSkills?: string[];
+  isPanelMode?: boolean;
+  secondaryPartnerName?: string;
+  secondaryPartnerRole?: string;
+  secondaryPortraitPath?: string;
+  isWarmupDrill?: boolean;
+  isNegotiation?: boolean;
+  screenShareEnabled?: boolean;
+  initialDeal?: NegotiationDealState;
 }
 
 export interface SuggestedReply {

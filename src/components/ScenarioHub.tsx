@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { ArrowRight, Briefcase, Building2, ChevronDown, ChevronUp, FileText, Lock, MessageSquare, PhoneCall, Plane, Sparkles, Stethoscope, TrainFront } from 'lucide-react';
+import { ArrowRight, Briefcase, Building2, ChevronDown, ChevronUp, FileText, Lock, MessageSquare, PhoneCall, Plane, Sparkles, Stethoscope, TrainFront, Zap } from 'lucide-react';
 import type { CefrLevel, DachRegion, InterviewStrictness, PaywallReason, PlanTier, Scenario, ScenarioCategory } from '../types.ts';
 
 interface ScenarioHubProps {
@@ -19,6 +19,7 @@ interface ScenarioHubProps {
   freeCustomPreviewUsed: boolean;
   onStartScenario: (scenario: Scenario) => void;
   onStartInstantDemo: () => void;
+  onStartWarmupDrill: () => void;
   onOpenCustomModal: (preset?: 'interview' | 'travel') => void;
   onOpenPaywall: (reason: PaywallReason) => void;
 }
@@ -101,6 +102,7 @@ export function ScenarioHub({
   freeCustomPreviewUsed,
   onStartScenario,
   onStartInstantDemo,
+  onStartWarmupDrill,
   onOpenCustomModal,
   onOpenPaywall,
 }: ScenarioHubProps) {
@@ -298,6 +300,15 @@ export function ScenarioHub({
                   <Sparkles className="h-3.5 w-3.5 text-sky-700" />
                   <span>Aus Stellenanzeige generieren</span>
                 </button>
+
+                <button
+                  type="button"
+                  onClick={onStartWarmupDrill}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-semibold text-amber-950 hover:bg-amber-100 transition-colors cursor-pointer"
+                >
+                  <Zap className="h-3.5 w-3.5 text-amber-600" />
+                  <span>5-Minuten Warm-Up vor dem echten Call</span>
+                </button>
               </>
             )}
 
@@ -429,8 +440,21 @@ export function ScenarioHub({
 
                 <div className="mt-4 border-t border-slate-100 pt-4 text-xs text-slate-500">
                   <span className="font-medium text-slate-700">{scenario.partnerName}</span>
+                  {scenario.secondaryPartnerName && (
+                    <>
+                      <span aria-hidden="true"> &amp; </span>
+                      <span className="font-medium text-slate-700">{scenario.secondaryPartnerName}</span>
+                    </>
+                  )}
                   <span aria-hidden="true"> · </span>
                   <span>{scenario.location}</span>
+                  {(scenario.isPanelMode || scenario.isNegotiation || scenario.screenShareEnabled) && (
+                    <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[11px] font-medium text-sky-700">
+                      {scenario.isPanelMode && <span>Panel: HR + Fachleitung</span>}
+                      {scenario.screenShareEnabled && <span>· Bildschirmfreigabe</span>}
+                      {scenario.isNegotiation && <span>Live Deal-Meter</span>}
+                    </div>
+                  )}
                 </div>
 
                 <div className="mt-5">

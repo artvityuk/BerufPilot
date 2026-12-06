@@ -38,6 +38,12 @@ function getReasonCopy(reason: PaywallReason): { title: string; subtitle: string
         subtitle:
           'Trainieren Sie harte Rückfragen zu Gehalt, Lebenslauf-Lücken und Kündigungsfristen im anspruchsvollen Interviewer-Modus.',
       };
+    case 'panel_mode':
+      return {
+        title: 'Panel-Interview & Bildschirmfreigabe freischalten',
+        subtitle:
+          'Trainieren Sie 2.-Runde-Entscheidergespräche mit HR + Fachleitung sowie geteilten Fallstudien und Shadow-Aussprache-Checks.',
+      };
     case 'debrief_locked':
       return {
         title: 'Vollständige Grammatik- & Register-Analyse freischalten',
@@ -214,11 +220,11 @@ export function PaywallModal({
                 </li>
                 <li className="flex items-start gap-2">
                   <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-sky-700" />
-                  <span>Perfekt für mehrstufige Runden (HR, Team-Lead &amp; Gehalt)</span>
+                  <span>Panel-Interview (HR + Fachleitung) &amp; Fallstudien-Bildschirmfreigabe</span>
                 </li>
                 <li className="flex items-start gap-2">
                   <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-sky-700" />
-                  <span>Unbegrenzte Muttersprachler-Upgrades &amp; Replay-Vergleiche</span>
+                  <span>Unbegrenzte Muttersprachler-Upgrades &amp; Shadow-Sprechchecks</span>
                 </li>
                 <li className="flex items-start gap-2">
                   <Check className="mt-0.5 h-3.5 w-3.5 shrink-0 text-sky-700" />

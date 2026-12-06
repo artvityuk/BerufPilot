@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { CoachPortalView } from './components/CoachPortalView.tsx';
 import { CustomScenarioModal } from './components/CustomScenarioModal.tsx';
 import { LiveVoiceStage } from './components/LiveVoiceStage.tsx';
 import { PaywallModal } from './components/PaywallModal.tsx';
@@ -8,9 +9,10 @@ import { SimulationStage } from './components/SimulationStage.tsx';
 import { TopBar } from './components/TopBar.tsx';
 import type { AppView } from './components/TopBar.tsx';
 import { VocabularyDeck } from './components/VocabularyDeck.tsx';
-import { SCENARIOS } from './data/scenarios.ts';
+import { SCENARIOS, WARMUP_DRILL_SCENARIO } from './data/scenarios.ts';
 import type {
   CefrLevel,
+  CoachAssignment,
   DachRegion,
   InterviewStrictness,
   PaywallReason,
@@ -184,6 +186,26 @@ export default function App() {
     });
   };
 
+  const handleLaunchAssignedScenario = (assignment: CoachAssignment) => {
+    const base = SCENARIOS[0];
+    setSelectedLevel(assignment.level);
+    setSimulationMode('voice');
+    setActiveScenario({
+      ...base,
+      id: `coach-${assignment.id}`,
+      title: assignment.scenarioTitle,
+      subtitle: `Zugewiesen für ${assignment.clientName}`,
+      register: assignment.register,
+      companyName: assignment.companyName,
+      location: assignment.companyName
+        ? `${assignment.companyName} · Coach-Zuweisung`
+        : 'Deutschland · Coach-Zuweisung',
+      customContext: assignment.customContext,
+      region: selectedRegion,
+      strictness: selectedStrictness,
+    });
+  };
+
   return (
     <div className="min-h-screen flex flex-col bg-[#F8FAFC] text-[#0F172A]">
       <TopBar
@@ -240,6 +262,12 @@ export default function App() {
             onDeleteSession={handleDeleteSession}
             onExploreScenarios={() => handleNavigate('hub')}
           />
+        ) : activeView === 'coach' ? (
+          <CoachPortalView
+            savedSessions={savedSessions}
+            onLaunchAssignedScenario={handleLaunchAssignedScenario}
+            onQuotaSynced={() => void syncAuthQuota()}
+          />
         ) : (
           <ScenarioHub
             scenarios={SCENARIOS}
@@ -258,6 +286,7 @@ export default function App() {
             freeCustomPreviewUsed={freeCustomPreviewUsed}
             onStartScenario={handleStartScenario}
             onStartInstantDemo={handleStartInstantDemo}
+            onStartWarmupDrill={() => handleStartScenario(WARMUP_DRILL_SCENARIO)}
             onOpenCustomModal={(preset) => setCustomModalPreset(preset ?? 'travel')}
             onOpenPaywall={openPaywall}
           />

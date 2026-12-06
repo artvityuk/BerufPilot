@@ -99,6 +99,26 @@ interface StoredTranscriptTurn {
   timestamp: number;
 }
 
+interface CoachPromoCodeRecord {
+  code: string;
+  coachOrg: string;
+  planTier: Exclude<PlanTier, 'free'>;
+  seatsTotal: number;
+  seatsRemaining: number;
+  createdAt: number;
+}
+
+interface CoachAssignmentRecord {
+  id: string;
+  clientName: string;
+  scenarioTitle: string;
+  companyName?: string;
+  level: string;
+  register: 'Sie-Form' | 'Du-Form';
+  customContext?: string;
+  createdAt: number;
+}
+
 const DATA_DIR = path.resolve(__dirname, '.data');
 const QUOTA_FILE_PATH = path.resolve(DATA_DIR, 'quotas.json');
 
@@ -107,6 +127,8 @@ const ipTrialStore = new Map<string, IpTrialRecord>();
 const liveTranscriptStore = new Map<string, StoredTranscriptTurn[]>();
 const consumedZeroQuotaDebriefs = new Set<string>();
 const processedStripeEvents = new Set<string>();
+const coachPromoStore = new Map<string, CoachPromoCodeRecord>();
+const coachAssignmentStore: CoachAssignmentRecord[] = [];
 
 function loadPersistedQuotaStore() {
   try {
@@ -117,6 +139,8 @@ function loadPersistedQuotaStore() {
       sessions?: Record<string, SessionQuota>;
       ipTrials?: Record<string, IpTrialRecord>;
       processedStripeEvents?: string[];
+      coachPromos?: Record<string, CoachPromoCodeRecord>;
+      coachAssignments?: CoachAssignmentRecord[];
     };
     const now = Date.now();
     if (parsed.sessions) {
@@ -140,6 +164,16 @@ function loadPersistedQuotaStore() {
         }
       }
     }
+    if (parsed.coachPromos) {
+      for (const [k, v] of Object.entries(parsed.coachPromos)) {
+        if (v && typeof v.code === 'string') {
+          coachPromoStore.set(k, v);
+        }
+      }
+    }
+    if (Array.isArray(parsed.coachAssignments)) {
+      coachAssignmentStore.push(...parsed.coachAssignments.slice(-100));
+    }
   } catch {
     // ignore corrupt/unavailable local cache on boot
   }
@@ -155,6 +189,8 @@ function savePersistedQuotaStore() {
       sessions: Object.fromEntries(sessionQuotaStore),
       ipTrials: Object.fromEntries(ipTrialStore),
       processedStripeEvents: Array.from(processedStripeEvents).slice(-5000),
+      coachPromos: Object.fromEntries(coachPromoStore),
+      coachAssignments: coachAssignmentStore.slice(-100),
     };
     fs.writeFileSync(QUOTA_FILE_PATH, JSON.stringify(payload), 'utf8');
   } catch {
@@ -1112,7 +1148,7 @@ Rules for your opening line:
         contents: 'Start the German roleplay simulation now with your opening greeting and prompt.',
         config: {
           systemInstruction,
-          thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
           responseMimeType: 'application/json',
           responseSchema: {
             type: Type.OBJECT,
@@ -1154,7 +1190,7 @@ interface TurnRequestBody {
   alreadyCompletedObjectiveIds: string[];
 }
 
-// Ultra-light live turn endpoint: ThinkingLevel.MINIMAL + minimal schema for sub-second response
+// Ultra-light live turn endpoint: ThinkingLevel.LOW + minimal schema for sub-second response
 app.post('/api/simulate/turn', requireAuth, async (req: Request, res: Response) => {
   try {
     const { scenario, level, history, userMessage, alreadyCompletedObjectiveIds = [] } =
@@ -1202,7 +1238,7 @@ Rules (keep latency ultra-low — do NOT evaluate grammar here):
       contents: prompt,
       config: {
         systemInstruction,
-        thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
         responseMimeType: 'application/json',
         responseSchema: {
           type: Type.OBJECT,
@@ -1624,6 +1660,175 @@ app.post(
   }
 );
 
+// Shadow & Re-Speak pronunciation/accuracy/cadence scorer for Scorecard upgrades
+app.post(
+  '/api/simulate/shadow-score',
+  requireAuthAllowZeroQuota,
+  heavyAiLimiter,
+  async (req: Request, res: Response) => {
+    try {
+      const { targetGerman, spokenGerman, register = 'Sie-Form' } = req.body as {
+        targetGerman?: string;
+        spokenGerman?: string;
+        register?: string;
+      };
+      const target = (targetGerman ?? '').trim();
+      const spoken = (spokenGerman ?? '').trim();
+      if (!target || !spoken) {
+        res.status(400).json({ error: 'Ziel- oder gesprochener Satz fehlt.' });
+        return;
+      }
+
+      const response = await ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents: `Target native German sentence (${register}):\n"${target}"\n\nLearner's re-spoken transcript:\n"${spoken}"`,
+        config: {
+          systemInstruction:
+            'You are a concise German pronunciation & executive speaking coach scoring a "Shadow & Re-Speak" drill. Compare the learner transcript to the native German sentence. Give a fair score from 0 to 100 (rewarding intact key wording, grammar endings, and natural phrasing; tolerating minor ASR punctuation differences), 1 concise German sentence in accuracyNote, and 1 concise German tip in cadenceNote on rhythm, stress, or vocal confidence.',
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              score: { type: Type.INTEGER },
+              accuracyNote: { type: Type.STRING },
+              cadenceNote: { type: Type.STRING },
+            },
+            required: ['score', 'accuracyNote', 'cadenceNote'],
+          },
+        },
+      });
+
+      const parsed = JSON.parse((response.text ?? '{}').trim()) as {
+        score?: number;
+        accuracyNote?: string;
+        cadenceNote?: string;
+      };
+      res.json({
+        score: Math.max(0, Math.min(100, Number(parsed.score ?? 75))),
+        spokenTranscript: spoken,
+        accuracyNote: parsed.accuracyNote ?? 'Satzstruktur gut getroffen.',
+        cadenceNote: parsed.cadenceNote ?? 'Betonen Sie die Verben am Satzende ruhig und deutlich.',
+      });
+    } catch (err) {
+      const formatted = formatApiError(err);
+      res.status(formatted.status).json({ error: formatted.message });
+    }
+  }
+);
+
+// B2B / Relocation Agency & Language School Coach Portal endpoints
+app.get('/api/coach/overview', requireAuthAllowZeroQuota, (_req: Request, res: Response) => {
+  const promos = Array.from(coachPromoStore.values())
+    .sort((a, b) => b.createdAt - a.createdAt)
+    .slice(0, 20);
+  const assignments = [...coachAssignmentStore].reverse().slice(0, 30);
+  res.json({ promos, assignments });
+});
+
+app.post('/api/coach/codes', requireAuthAllowZeroQuota, (req: Request, res: Response) => {
+  const { coachOrg, planTier = 'career_pro' } = req.body as {
+    coachOrg?: string;
+    planTier?: 'relocation' | 'career_pro';
+  };
+  const cleanOrg = (coachOrg ?? '').trim().slice(0, 80);
+  if (cleanOrg.length < 2) {
+    res.status(400).json({ error: 'Bitte Namen der Agentur oder Sprachschule angeben.' });
+    return;
+  }
+  const resolvedTier: Exclude<PlanTier, 'free'> =
+    planTier === 'relocation' ? 'relocation' : 'career_pro';
+  const suffix = crypto.randomBytes(3).toString('hex').toUpperCase();
+  const code = `DACH-${suffix}-10`;
+  const record: CoachPromoCodeRecord = {
+    code,
+    coachOrg: cleanOrg,
+    planTier: resolvedTier,
+    seatsTotal: 10,
+    seatsRemaining: 10,
+    createdAt: Date.now(),
+  };
+  coachPromoStore.set(code, record);
+  if (coachPromoStore.size > 200) {
+    const oldestKey = coachPromoStore.keys().next().value;
+    if (oldestKey) coachPromoStore.delete(oldestKey);
+  }
+  savePersistedQuotaStore();
+  res.status(201).json({ promo: record });
+});
+
+app.post(
+  '/api/coach/redeem',
+  requireAuthAllowZeroQuota,
+  async (req: AuthenticatedRequest, res: Response) => {
+    const authSession = req.authSession!;
+    const rawCode = String((req.body as { code?: string })?.code ?? '')
+      .trim()
+      .toUpperCase();
+    if (!rawCode) {
+      res.status(400).json({ error: 'Bitte einen gültigen Team- oder Coach-Code eingeben.' });
+      return;
+    }
+
+    const promo = coachPromoStore.get(rawCode);
+    if (!promo || promo.seatsRemaining <= 0) {
+      res.status(404).json({
+        error: 'Code ungültig oder alle 10 Plätze dieses Kontingents wurden bereits eingelöst.',
+      });
+      return;
+    }
+
+    promo.seatsRemaining -= 1;
+    const pkg = PLAN_PACKAGES[promo.planTier];
+    await creditQuotaSeconds(authSession.sessionId, pkg.seconds, promo.planTier);
+    const updated = sessionQuotaStore.get(authSession.sessionId);
+
+    res.json({
+      redeemed: true,
+      coachOrg: promo.coachOrg,
+      planTier: updated?.planTier ?? promo.planTier,
+      remainingSeconds: updated?.remainingSeconds ?? pkg.seconds,
+      seatsRemaining: promo.seatsRemaining,
+    });
+  }
+);
+
+app.post('/api/coach/assignments', requireAuthAllowZeroQuota, (req: Request, res: Response) => {
+  const { clientName, scenarioTitle, companyName, level = 'B1', register = 'Sie-Form', customContext } =
+    req.body as Partial<CoachAssignmentRecord>;
+  if (!clientName?.trim() || !scenarioTitle?.trim()) {
+    res.status(400).json({ error: 'Klientenname und Szenario-Titel sind erforderlich.' });
+    return;
+  }
+  const assignment: CoachAssignmentRecord = {
+    id: `assign_${crypto.randomBytes(6).toString('hex')}`,
+    clientName: clientName.trim().slice(0, 80),
+    scenarioTitle: scenarioTitle.trim().slice(0, 120),
+    companyName: companyName?.trim().slice(0, 80) || undefined,
+    level: ['A2', 'B1', 'B2', 'C1'].includes(String(level)) ? String(level) : 'B1',
+    register: register === 'Du-Form' ? 'Du-Form' : 'Sie-Form',
+    customContext: customContext?.trim().slice(0, 1200) || undefined,
+    createdAt: Date.now(),
+  };
+  coachAssignmentStore.push(assignment);
+  if (coachAssignmentStore.length > 100) {
+    coachAssignmentStore.shift();
+  }
+  savePersistedQuotaStore();
+  res.status(201).json({ assignment });
+});
+
+interface LiveDealInit {
+  salaryEuro: number;
+  targetSalaryEuro: number;
+  vacationDays: number;
+  targetVacationDays: number;
+  remoteDays: number;
+  targetRemoteDays: number;
+  overtimeRule: 'abgegolten' | 'freizeitausgleich';
+  won: boolean;
+}
+
 interface LiveInitPayload {
   type: 'init';
   level: string;
@@ -1643,11 +1848,18 @@ interface LiveInitPayload {
     strictness?: 'friendly' | 'standard' | 'challenging';
     region?: 'munich' | 'hamburg' | 'vienna' | 'zurich';
     companyName?: string;
+    isPanelMode?: boolean;
+    secondaryPartnerName?: string;
+    secondaryPartnerRole?: string;
+    isWarmupDrill?: boolean;
+    isNegotiation?: boolean;
+    screenShareEnabled?: boolean;
+    initialDeal?: LiveDealInit;
   };
 }
 
 interface LiveClientMessage {
-  type: 'init' | 'audio' | 'repeat' | 'end';
+  type: 'init' | 'audio' | 'repeat' | 'trigger_screen_share' | 'end';
   data?: string;
   level?: string;
   scenario?: LiveInitPayload['scenario'];
@@ -1655,6 +1867,96 @@ interface LiveClientMessage {
 
 interface AuthenticatedSocketRequest extends http.IncomingMessage {
   authSessionId?: string;
+}
+
+function detectPanelSpeakerFromText(text: string): 'hr' | 'lead' | null {
+  const lower = text.toLowerCase();
+  if (
+    lower.includes('danke sabine') ||
+    lower.includes('markus hier') ||
+    lower.includes('herr dr. hoffmann') ||
+    lower.includes('fachliche rückfrage') ||
+    lower.includes('aus fachlicher sicht') ||
+    lower.includes('übernehme ich') ||
+    lower.includes('fallstudie')
+  ) {
+    return 'lead';
+  }
+  if (
+    lower.includes('danke markus') ||
+    lower.includes('sabine hier') ||
+    lower.includes('kündigungsfrist') ||
+    lower.includes('rahmenbedingungen') ||
+    lower.includes('gehaltsvorstellung') ||
+    lower.includes('unternehmenskultur')
+  ) {
+    return 'hr';
+  }
+  return null;
+}
+
+async function buildScreenSharePayload(
+  scenario: LiveInitPayload['scenario']
+): Promise<{
+  title: string;
+  mode: 'cv' | 'case';
+  subtitle: string;
+  body: string;
+  bullets: string[];
+}> {
+  if (scenario.cvJobContext && scenario.cvJobContext.trim().length > 20) {
+    try {
+      const res = await ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents: `Candidate CV / Role context:\n${scenario.cvJobContext.slice(0, 3000)}`,
+        config: {
+          systemInstruction:
+            'Create a realistic German "Screen Share" walkthrough card for Phase 3 of a corporate video interview based on the candidate CV/job context. Highlight one concrete project, metric, or transition gap for live discussion.',
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              title: { type: Type.STRING },
+              subtitle: { type: Type.STRING },
+              body: { type: Type.STRING },
+              bullets: { type: Type.ARRAY, items: { type: Type.STRING } },
+            },
+            required: ['title', 'subtitle', 'body', 'bullets'],
+          },
+        },
+      });
+      const parsed = JSON.parse((res.text ?? '{}').trim()) as {
+        title?: string;
+        subtitle?: string;
+        body?: string;
+        bullets?: string[];
+      };
+      if (parsed.title && parsed.body) {
+        return {
+          title: parsed.title,
+          mode: 'cv',
+          subtitle: parsed.subtitle || 'Lebenslauf-Auszug (geteilter Bildschirm)',
+          body: parsed.body,
+          bullets: (parsed.bullets || []).slice(0, 3),
+        };
+      }
+    } catch {
+      // fall through cleanly to structured German case study
+    }
+  }
+
+  return {
+    title: 'Fallstudie: Lieferverzögerung beim Schlüsselkunden',
+    mode: 'case',
+    subtitle: 'Eskalations-E-Mail · Fachabteilung & Kundenkontakt',
+    body: '„Sehr geehrtes Team, durch das fehlende Update verzögert sich unsere Produktion um 10 Werktage. Bitte senden Sie bis 16:00 Uhr einen konkreten Maßnahmenplan.“',
+    bullets: [
+      'Ursache sachlich einordnen (ohne Schuldzuweisung)',
+      'Sofortigen Zwischenstand & Workaround anbieten',
+      'Verbindlichen Zeitplan für die Freigabe nennen',
+    ],
+  };
 }
 
 function setupLiveWebSocket(server: http.Server) {
@@ -1697,13 +1999,18 @@ function setupLiveWebSocket(server: http.Server) {
     let lastDeductedAt = Date.now();
     const frictionTimers: NodeJS.Timeout[] = [];
 
-    // Server-side transcript capture & real-time objective tracking
+    // Server-side transcript capture, panel speaker tracking, negotiation meter & objective tracking
     const serverTranscript: StoredTranscriptTurn[] = [];
     let pendingUserText = '';
     let pendingPartnerText = '';
     let sessionObjectives: Array<{ id: string; label: string }> = [];
     const completedObjectiveSet = new Set<string>();
     let objectiveCheckInFlight = false;
+    let activeScenarioRef: LiveInitPayload['scenario'] | null = null;
+    let activePanelSpeaker: 'hr' | 'lead' = 'hr';
+    let screenShareSent = false;
+    let dealState: LiveDealInit | null = null;
+    let dealCheckInFlight = false;
 
     const flushServerTranscript = (): boolean => {
       const u = pendingUserText.trim();
@@ -1715,11 +2022,69 @@ function setupLiveWebSocket(server: http.Server) {
       const p = pendingPartnerText.trim();
       if (p) {
         serverTranscript.push({ role: 'partner', german: p, timestamp: Date.now() });
+        if (activeScenarioRef?.isPanelMode) {
+          const detected = detectPanelSpeakerFromText(p);
+          if (detected && detected !== activePanelSpeaker) {
+            activePanelSpeaker = detected;
+            safeSend({ type: 'panel_speaker', speaker: activePanelSpeaker });
+          }
+        }
         pendingPartnerText = '';
       }
       pruneBoundedStores();
       liveTranscriptStore.set(liveSessionId, [...serverTranscript]);
       return hadUserSpeech;
+    };
+
+    const checkLiveNegotiationDeal = async () => {
+      if (!dealState || dealCheckInFlight || isClosing) return;
+      const recent = serverTranscript.slice(-8);
+      if (!recent.some((t) => t.role === 'user')) return;
+      dealCheckInFlight = true;
+      try {
+        const dialogueText = recent
+          .map((t) => `${t.role === 'user' ? 'Kandidat/in' : 'Arbeitgeber'}: ${t.german}`)
+          .join('\n');
+        const res = await ai.models.generateContent({
+          model: 'gemini-4-hydrogen',
+          contents: `Current agreed contract terms: Salary ${dealState.salaryEuro} EUR, Vacation ${dealState.vacationDays} days, Remote ${dealState.remoteDays} days/week, Overtime "${dealState.overtimeRule}".\n\nRecent negotiation dialogue:\n${dialogueText}`,
+          config: {
+            systemInstruction:
+              'Track concrete employment contract concessions the employer verbally agreed to or improved in the latest turns. Only raise numbers when the employer actually moved in the dialogue (otherwise keep current values). Set won=true once the candidate secured at least 2 meaningful concessions or >=75000 EUR + 30 vacation days while staying polite.',
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                salaryEuro: { type: Type.INTEGER },
+                vacationDays: { type: Type.INTEGER },
+                remoteDays: { type: Type.INTEGER },
+                overtimeRule: { type: Type.STRING, enum: ['abgegolten', 'freizeitausgleich'] },
+                won: { type: Type.BOOLEAN },
+              },
+              required: ['salaryEuro', 'vacationDays', 'remoteDays', 'overtimeRule', 'won'],
+            },
+          },
+        });
+        const parsed = JSON.parse((res.text ?? '{}').trim()) as Partial<LiveDealInit>;
+        const nextDeal: LiveDealInit = {
+          ...dealState,
+          salaryEuro: Math.max(dealState.salaryEuro, Math.min(95000, Number(parsed.salaryEuro ?? dealState.salaryEuro))),
+          vacationDays: Math.max(dealState.vacationDays, Math.min(35, Number(parsed.vacationDays ?? dealState.vacationDays))),
+          remoteDays: Math.max(dealState.remoteDays, Math.min(5, Number(parsed.remoteDays ?? dealState.remoteDays))),
+          overtimeRule:
+            parsed.overtimeRule === 'freizeitausgleich'
+              ? 'freizeitausgleich'
+              : dealState.overtimeRule,
+          won: Boolean(parsed.won || dealState.won),
+        };
+        dealState = nextDeal;
+        safeSend({ type: 'deal_update', deal: nextDeal });
+      } catch {
+        // ignore transient errors
+      } finally {
+        dealCheckInFlight = false;
+      }
     };
 
     const checkLiveObjectives = async () => {
@@ -1741,7 +2106,7 @@ function setupLiveWebSocket(server: http.Server) {
           config: {
             systemInstruction:
               'Determine which open German conversation objectives the learner has clearly addressed so far based on the dialogue. Return ONLY the matching objective IDs in completedIds (be fair and accurate — only mark an objective complete when the learner actually spoke about it).',
-            thinkingConfig: { thinkingLevel: ThinkingLevel.MINIMAL },
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
             responseMimeType: 'application/json',
             responseSchema: {
               type: Type.OBJECT,
@@ -1846,7 +2211,21 @@ function setupLiveWebSocket(server: http.Server) {
 
         if (msg.type === 'init' && msg.scenario && !liveSession) {
           const { scenario, level = 'B1' } = msg;
+          activeScenarioRef = scenario;
           sessionObjectives = Array.isArray(scenario.objectives) ? scenario.objectives : [];
+          if (scenario.isNegotiation || scenario.id === 'contract-salary-negotiation') {
+            dealState = scenario.initialDeal ?? {
+              salaryEuro: 70000,
+              targetSalaryEuro: 78000,
+              vacationDays: 28,
+              targetVacationDays: 30,
+              remoteDays: 2,
+              targetRemoteDays: 3,
+              overtimeRule: 'abgegolten',
+              won: false,
+            };
+          }
+
           const allowedVoices = ['Puck', 'Charon', 'Kore', 'Fenrir', 'Zephyr'];
           const voiceName =
             scenario.voiceName && allowedVoices.includes(scenario.voiceName)
@@ -1859,15 +2238,34 @@ function setupLiveWebSocket(server: http.Server) {
 
           const isInterview = scenario.category === 'Beruf & Interview';
           const isDuForm = scenario.register === 'Du-Form';
+          const isPanel = Boolean(scenario.isPanelMode);
+          const isWarmup = Boolean(scenario.isWarmupDrill);
+          const isNegotiation = Boolean(dealState);
 
-          const interviewGuidance = isInterview
-            ? `6. VIDEOKONFERENZ-ABLAUF (4-Phasen-Erstgespräch in Deutschland):
+          const specialModeGuidance = isWarmup
+            ? `6. 5-MINUTEN WARM-UP DRILL (HIGH-ENERGY):
+Du bist ein lockerer, motivierender deutscher Interview-Coach direkt 15 Minuten vor dem echten Gespräch. Führe einen knackigen 3-Runden-Sprint (max. 20 Wörter pro Ansage):
+- Runde 1 (Artikulation): Gib sofort einen kurzen Zungenbrecher zum Nachsprechen (z. B. „Fischers Fritz fischt frische Fische“ oder „Blaukraut bleibt Blaukraut“) und lobe energisch.
+- Runde 2 (Small-Talk-Reflex): Stelle 2 blitzschnelle Einstiegsfragen („Wie war die Einwahl?“, „Was reizt Sie spontan an der Stelle?“).
+- Runde 3 (2-Satz-Pitch): Lass den Kandidaten seinen kurzen Elevator Pitch üben und gib direkt ein kurzes „Sitzt perfekt — viel Erfolg gleich!“. `
+            : isPanel
+              ? `6. PANEL-INTERVIEW MODUS (ZWEI PERSONEN IM CALL):
+In diesem Video-Call sitzen ZWEI Gesprächspartner:
+- ${scenario.partnerName} (${scenario.partnerRole}): achtet auf Kulturfit, Motivation, Kündigungsfrist und Rahmenbedingungen.
+- ${scenario.secondaryPartnerName || 'Dr. Markus Hoffmann'} (${scenario.secondaryPartnerRole || 'Abteilungsleiter'}): stellt fachliche Rückfragen, Projekt-Deep-Dives und diskutiert die geteilte Fallstudie.
+WICHTIG FÜR DEN SPRECHERWECHSEL: Beginne als ${scenario.partnerName}. Wenn du zwischen beiden Rollen wechselst, kündige die Übergabe ganz natürlich im gesprochenen Satz an (z. B. „Danke Sabine, Markus hier – dazu hätte ich eine fachliche Rückfrage…“ oder „Danke Markus! Sabine übernimmt wieder kurz für die Rahmenbedingungen…“). Sprich niemals eckige Klammern laut aus.`
+              : isNegotiation
+                ? `6. GEHALTS- & VERTRAGSVERHANDLUNG (TARGET DEAL):
+Aktuelles Angebot auf dem Tisch: ${dealState!.salaryEuro} € Jahresbrutto, ${dealState!.vacationDays} Urlaubstage, ${dealState!.remoteDays} Homeoffice-Tage/Woche, Überstundenregel „${dealState!.overtimeRule}“.
+Bleibe höflich-professionell, aber verteidige das Budget zunächst realistisch („Unser Gehaltsband für diese Stufe ist eigentlich bei 72.000 € gedeckelt…“, „28 Urlaubstage sind bei uns Standard“). Gewähre erst dann schrittweise Zugeständnisse (z. B. +3.000–6.000 €, 30 Urlaubstage, 3 Remote-Tage oder Freizeitausgleich), wenn der Kandidat ruhig, höflich und mit konkretem Mehrwert argumentiert.`
+                : isInterview
+                  ? `6. VIDEOKONFERENZ-ABLAUF (4-Phasen-Erstgespräch in Deutschland):
 Du führst dieses Gespräch als echte Videokonferenz (Zoom/Teams)${scenario.companyName ? ` für das Unternehmen "${scenario.companyName}"` : ''} und strukturierst es natürlich in 4 Phasen — stelle pro Antwort genau EINE klare Frage:
 - Phase 1 (Tech-Check & Small Talk, direkt zu Beginn): Begrüße freundlich und beginne mit dem typischen Video-Check, z. B.: ${isDuForm ? '„Hallo! Kannst du mich gut hören und sehen? Hat die Einwahl problemlos geklappt?“' : '„Hallo! Können Sie mich gut hören und sehen? Hat die Einwahl problemlos geklappt?“'}
 - Phase 2 (Selbstvorstellung & Motivation): Sobald die Begrüßung geklärt ist, leite über zu: ${isDuForm ? '„Erzähl mir doch kurz etwas über dich und warum du dich auf diese Stelle beworben hast.“' : '„Erzählen Sie mir doch kurz etwas über sich und warum Sie sich auf diese Stelle beworben haben.“'}
 - Phase 3 (Vertiefung & Rückfrage / Curveball): Stelle danach gezielte Praxis- oder Rahmenfragen passend zum Stellenprofil${scenario.cvJobContext ? ' und zum Lebenslauf des Kandidaten' : ''} (z. B. Umgang mit knappen Fristen, Lücke im Lebenslauf, Zusammenarbeit auf Deutsch, Kündigungsfrist/Visum oder Gehaltsrahmen).
 - Phase 4 (Kandidatenfragen & Abschluss): Gegen Ende frage natürlich: ${isDuForm ? '„Welche Fragen hast du noch an uns?“' : '„Welche Fragen haben Sie noch an uns?“'} und verabschiede dich nach der Antwort professionell.`
-            : `6. WICHTIG — PHYSISCHE PRÄSENZ VOR ORT: Du bist NICHT am Telefon und NICHT in einem Videoanruf! Du stehst oder sitzt leibhaftig direkt neben bzw. unmittelbar vor dem Nutzer am Ort "${scenario.location}". Verwende niemals Telefon-Floskeln (kein „Hallo am Telefon“, kein „Hören Sie mich?“, kein „Auf Wiederhören“). Beziehe dich ganz natürlich auf das direkte Gegenüber und physische Dinge vor euch (z. B. Fahrschein oder Handybildschirm anschauen, Richtung Ausgang/Gleis zeigen, Reisepass oder Formular auf dem Tresen prüfen, durch das Wohnzimmer gehen, Medikamentenschachtel über den Tresen reichen) und verabschiede dich persönlich vor Ort („Gute Fahrt!“, „Einen schönen Tag noch!“).`;
+                  : `6. WICHTIG — PHYSISCHE PRÄSENZ VOR ORT: Du bist NICHT am Telefon und NICHT in einem Videoanruf! Du stehst oder sitzt leibhaftig direkt neben bzw. unmittelbar vor dem Nutzer am Ort "${scenario.location}". Verwende niemals Telefon-Floskeln (kein „Hallo am Telefon“, kein „Hören Sie mich?“, kein „Auf Wiederhören“). Beziehe dich ganz natürlich auf das direkte Gegenüber und physische Dinge vor euch (z. B. Fahrschein oder Handybildschirm anschauen, Richtung Ausgang/Gleis zeigen, Reisepass oder Formular auf dem Tresen prüfen, durch das Wohnzimmer gehen, Medikamentenschachtel über den Tresen reichen) und verabschiede dich persönlich vor Ort („Gute Fahrt!“, „Einen schönen Tag noch!“).`;
 
           const systemInstruction = `Du bist ${scenario.partnerName} (${scenario.partnerRole}) — Kontext: "${scenario.location}".
 Du führst ein echtes, lebendiges Gespräch auf Deutsch mit einer Person auf Sprachniveau ${level} (GER).
@@ -1883,12 +2281,12 @@ Wichtige Gesprächspunkte, die im Verlauf natürlich vorkommen sollen:
 ${objectivesList}
 
 Regeln für dein Verhalten & authentisches gesprochenes Deutsch:
-1. Bleibe zu 100 % in deiner Rolle als ${scenario.partnerName}. Du bist ein echter Muttersprachler im DACH-Raum — kein KI-Assistent und kein Sprachlehrer.
+1. Bleibe zu 100 % in deiner Rolle${isPanel ? ' (bzw. deinen beiden Panel-Rollen)' : ` als ${scenario.partnerName}`}. Du bist ein echter Muttersprachler im DACH-Raum — kein KI-Assistent und kein Sprachlehrer.
 2. SPRECHDAUER & BACKCHANNELING: Halte deine eigenen Wortbeiträge strikt kurz (maximal 25–35 Wörter pro Zug), damit der Kandidat möglichst viel selbst spricht. Nutze gelegentlich kurze, natürliche Hörsignale („Mhm, verstehe“, „Alles klar“, „Spannend“), bevor du deine nächste Frage stellst.
 3. GESPROCHENE SPRACHE & MODALPARTIKELN: Sprich lebendiges, alltagsnahes Deutsch mit natürlichen Modalpartikeln („halt“, „eben“, „mal“, „eigentlich“, „ja“, „schon“, „quasi“) und umgangssprachlichen Kontraktionen („'ne“, „aufs“, „im“, „zum“) statt gestelzter Schriftsprache. In Phase 3 oder 4 darfst du ab und zu ganz kurz menschlich überlegen („Ähm, lassen Sie mich kurz überlegen…“ / „Gute Frage – also…“).
 4. Passe Sprechtempo und Wortwahl unauffällig an Niveau ${level} an. Korrigiere niemals explizit Grammatik während des Gesprächs — bei Unklarheiten frage einfach natürlich nach.
 5. Reagiere spontan, menschlich und situationsgerecht — auch wenn später im Gespräch kleine Störungen oder Zeitdruck auftreten.
-${interviewGuidance}`;
+${specialModeGuidance}`;
 
           liveSession = await liveAi.live.connect({
             model: 'gemini-4-live',
@@ -1901,7 +2299,7 @@ ${interviewGuidance}`;
               },
               realtimeInputConfig: {
                 automaticActivityDetection: {
-                  silenceDurationMs: 1700,
+                  silenceDurationMs: isWarmup ? 1300 : 1700,
                 },
               },
               inputAudioTranscription: {},
@@ -1920,6 +2318,13 @@ ${interviewGuidance}`;
                 }
                 if (content?.outputTranscription?.text) {
                   pendingPartnerText += ` ${content.outputTranscription.text}`;
+                  if (activeScenarioRef?.isPanelMode) {
+                    const liveSpeaker = detectPanelSpeakerFromText(pendingPartnerText);
+                    if (liveSpeaker && liveSpeaker !== activePanelSpeaker) {
+                      activePanelSpeaker = liveSpeaker;
+                      safeSend({ type: 'panel_speaker', speaker: activePanelSpeaker });
+                    }
+                  }
                   safeSend({
                     type: 'outputTranscript',
                     text: content.outputTranscription.text,
@@ -1932,12 +2337,18 @@ ${interviewGuidance}`;
                 }
                 if (content?.interrupted) {
                   const hadUserSpeech = flushServerTranscript();
-                  if (hadUserSpeech) void checkLiveObjectives();
+                  if (hadUserSpeech) {
+                    void checkLiveObjectives();
+                    if (isNegotiation) void checkLiveNegotiationDeal();
+                  }
                   safeSend({ type: 'interrupted' });
                 }
                 if (content?.turnComplete) {
                   const hadUserSpeech = flushServerTranscript();
-                  if (hadUserSpeech) void checkLiveObjectives();
+                  if (hadUserSpeech) {
+                    void checkLiveObjectives();
+                    if (isNegotiation) void checkLiveNegotiationDeal();
+                  }
                   safeSend({ type: 'turnComplete' });
                 }
               },
@@ -1964,68 +2375,111 @@ ${interviewGuidance}`;
             remainingSeconds: initialQuota?.remainingSeconds,
             planTier: initialQuota?.planTier ?? 'free',
           });
-
-          liveSession.sendRealtimeInput({
-            text: isInterview
-              ? `Beginne jetzt die Videokonferenz als ${scenario.partnerName} direkt mit Phase 1 (kurze freundliche Begrüßung passend zur Region und kurzer Audio-/Video-Tech-Check auf Deutsch, max. 25 Wörter).`
-              : `Beginne jetzt die Situation als ${scenario.partnerName} direkt mit deiner ersten natürlichen Begrüßung auf Deutsch (max. 25 Wörter).`,
-          });
-
-          // Dynamic Mid-Call "Call Friction" micro-events (all cleared in cleanup)
-          const firstFrictionTimer = setTimeout(() => {
-            if (isClosing || !liveSession) return;
-            if (isInterview) {
-              safeSend({
-                type: 'friction_event',
-                kind: 'audio_glitch',
-                label: 'Kurze Leitungsstörung',
-              });
-              liveSession.sendRealtimeInput({
-                text: isDuForm
-                  ? "[LIVE-EREIGNIS: Kurze Verbindungsstörung] Deine Leitung hat gerade für eine Sekunde gehakt. Reagiere sofort menschlich und knapp auf Deutsch (max. 25 Wörter): ‚Entschuldigung, du warst gerade ganz kurz abgehackt – könntest du den letzten Punkt noch einmal kurz wiederholen?‘"
-                  : "[LIVE-EREIGNIS: Kurze Verbindungsstörung] Deine Leitung hat gerade für eine Sekunde gehakt. Reagiere sofort menschlich und knapp auf Deutsch (max. 25 Wörter): ‚Entschuldigung, Sie waren gerade ganz kurz abgehackt – könnten Sie den letzten Punkt noch einmal kurz zusammenfassen?‘",
-              });
-            } else {
-              const idLower = (scenario.id || scenario.title || '').toLowerCase();
-              const isTransit = idLower.includes('ubahn') || idLower.includes('bahn');
-              const isFlight = idLower.includes('flight') || idLower.includes('flug');
-              const hiccupLabel = isTransit
-                ? 'Durchsage: Spontaner Gleiswechsel'
-                : isFlight
-                  ? 'Gate-Änderung am Schalter'
-                  : 'Kartenlesegerät streikt kurz';
-              const hiccupPrompt = isTransit
-                ? '[LIVE-EREIGNIS: Spontaner Gleiswechsel / App-Problem] Erwähne beiläufig und realistisch auf Deutsch (max. 28 Wörter), dass gerade eine Durchsage kam (z. B. Gleiswechsel auf Gleis 14 oder der QR-Scanner streikt kurz), und bitte den Gegenüber um kurze Bestätigung.'
-                : isFlight
-                  ? '[LIVE-EREIGNIS: Kurzes System-Update] Am Schalter poppt eine Meldung auf: Der Anschlussflug hat das Gate gewechselt oder die Buchung muss kurz manuell bestätigt werden. Erwähne das knapp auf Deutsch (max. 28 Wörter).'
-                  : '[LIVE-EREIGNIS: Kleines Alltagsproblem] Das Kartenlesegerät bzw. der Drucker hängt gerade kurz oder ein Nachweis wird kurz benötigt. Erwähne das ganz natürlich auf Deutsch (max. 28 Wörter) und schau, wie dein Gegenüber reagiert.';
-              safeSend({
-                type: 'friction_event',
-                kind: 'local_hiccup',
-                label: hiccupLabel,
-              });
-              liveSession.sendRealtimeInput({ text: hiccupPrompt });
-            }
-          }, 110_000);
-          frictionTimers.push(firstFrictionTimer);
-
-          if (isInterview) {
-            const hardStopTimer = setTimeout(() => {
-              if (isClosing || !liveSession) return;
-              safeSend({
-                type: 'friction_event',
-                kind: 'time_check',
-                label: 'Noch 2 Min. bis zum nächsten Termin',
-              });
-              liveSession.sendRealtimeInput({
-                text: isDuForm
-                  ? "[LIVE-EREIGNIS: Zeitdruck / Hard Stop] Du schaust kurz auf die Uhr vor deinem nächsten Call. Sage freundlich und bestimmt auf Deutsch (max. 28 Wörter): ‚Wir haben noch zwei Minuten bis zu meinem nächsten Termin – kommen wir noch kurz zu deinen Fragen und deinem möglichen Startdatum.‘"
-                  : "[LIVE-EREIGNIS: Zeitdruck / Hard Stop] Du schaust kurz auf die Uhr vor deinem nächsten Call. Sage freundlich und bestimmt auf Deutsch (max. 28 Wörter): ‚Wir haben noch zwei Minuten bis zu meinem nächsten Termin – kommen wir noch kurz zu Ihren Fragen und dem möglichen Startdatum.‘",
-              });
-            }, 210_000);
-            frictionTimers.push(hardStopTimer);
+          if (dealState) {
+            safeSend({ type: 'deal_update', deal: dealState });
           }
 
+          liveSession.sendRealtimeInput({
+            text: isWarmup
+              ? `Starte jetzt das energiegeladene 3-Minuten Warm-Up als ${scenario.partnerName}: Begrüße locker und gib sofort den ersten kurzen Zungenbrecher zum Aufwärmen (max. 22 Wörter).`
+              : isPanel
+                ? `Beginne jetzt das Panel-Interview als ${scenario.partnerName} (zusammen mit ${scenario.secondaryPartnerName || 'Dr. Markus Hoffmann'}): kurze freundliche Begrüßung beider Personen und Audio-/Video-Check (max. 28 Wörter).`
+                : isInterview
+                  ? `Beginne jetzt die Videokonferenz als ${scenario.partnerName} direkt mit Phase 1 (kurze freundliche Begrüßung passend zur Region und kurzer Audio-/Video-Tech-Check auf Deutsch, max. 25 Wörter).`
+                  : `Beginne jetzt die Situation als ${scenario.partnerName} direkt mit deiner ersten natürlichen Begrüßung auf Deutsch (max. 25 Wörter).`,
+          });
+
+          const triggerScreenShareNow = async () => {
+            if (screenShareSent || isClosing || !liveSession) return;
+            screenShareSent = true;
+            const payload = await buildScreenSharePayload(scenario);
+            if (isClosing || !liveSession) return;
+            safeSend({ type: 'screen_share', payload });
+            liveSession.sendRealtimeInput({
+              text: `[LIVE-EREIGNIS: Bildschirmfreigabe] Du teilst jetzt deinen Bildschirm im Video-Call mit dem Titel "${payload.title}". Sage natürlich auf Deutsch (max. 28 Wörter): „Ich teile kurz meinen Bildschirm – schauen wir uns das gemeinsam an: ${payload.title}. Wie würden Sie hier vorgehen?“`,
+            });
+          };
+
+          if (
+            !isWarmup &&
+            !isNegotiation &&
+            (scenario.screenShareEnabled || scenario.isPanelMode)
+          ) {
+            const screenShareTimer = setTimeout(() => {
+              void triggerScreenShareNow();
+            }, 75_000);
+            frictionTimers.push(screenShareTimer);
+          }
+
+          // Dynamic Mid-Call "Call Friction" micro-events (all cleared in cleanup)
+          if (!isWarmup) {
+            const firstFrictionTimer = setTimeout(() => {
+              if (isClosing || !liveSession) return;
+              if (isInterview) {
+                safeSend({
+                  type: 'friction_event',
+                  kind: 'audio_glitch',
+                  label: 'Kurze Leitungsstörung',
+                });
+                liveSession.sendRealtimeInput({
+                  text: isDuForm
+                    ? "[LIVE-EREIGNIS: Kurze Verbindungsstörung] Deine Leitung hat gerade für eine Sekunde gehakt. Reagiere sofort menschlich und knapp auf Deutsch (max. 25 Wörter): ‚Entschuldigung, du warst gerade ganz kurz abgehackt – könntest du den letzten Punkt noch einmal kurz wiederholen?‘"
+                    : "[LIVE-EREIGNIS: Kurze Verbindungsstörung] Deine Leitung hat gerade für eine Sekunde gehakt. Reagiere sofort menschlich und knapp auf Deutsch (max. 25 Wörter): ‚Entschuldigung, Sie waren gerade ganz kurz abgehackt – könnten Sie den letzten Punkt noch einmal kurz zusammenfassen?‘",
+                });
+              } else {
+                const idLower = (scenario.id || scenario.title || '').toLowerCase();
+                const isTransit = idLower.includes('ubahn') || idLower.includes('bahn');
+                const isFlight = idLower.includes('flight') || idLower.includes('flug');
+                const hiccupLabel = isTransit
+                  ? 'Durchsage: Spontaner Gleiswechsel'
+                  : isFlight
+                    ? 'Gate-Änderung am Schalter'
+                    : 'Kartenlesegerät streikt kurz';
+                const hiccupPrompt = isTransit
+                  ? '[LIVE-EREIGNIS: Spontaner Gleiswechsel / App-Problem] Erwähne beiläufig und realistisch auf Deutsch (max. 28 Wörter), dass gerade eine Durchsage kam (z. B. Gleiswechsel auf Gleis 14 oder der QR-Scanner streikt kurz), und bitte den Gegenüber um kurze Bestätigung.'
+                  : isFlight
+                    ? '[LIVE-EREIGNIS: Kurzes System-Update] Am Schalter poppt eine Meldung auf: Der Anschlussflug hat das Gate gewechselt oder die Buchung muss kurz manuell bestätigt werden. Erwähne das knapp auf Deutsch (max. 28 Wörter).'
+                    : '[LIVE-EREIGNIS: Kleines Alltagsproblem] Das Kartenlesegerät bzw. der Drucker hängt gerade kurz oder ein Nachweis wird kurz benötigt. Erwähne das ganz natürlich auf Deutsch (max. 28 Wörter) und schau, wie dein Gegenüber reagiert.';
+                safeSend({
+                  type: 'friction_event',
+                  kind: 'local_hiccup',
+                  label: hiccupLabel,
+                });
+                liveSession.sendRealtimeInput({ text: hiccupPrompt });
+              }
+            }, 110_000);
+            frictionTimers.push(firstFrictionTimer);
+
+            if (isInterview) {
+              const hardStopTimer = setTimeout(() => {
+                if (isClosing || !liveSession) return;
+                safeSend({
+                  type: 'friction_event',
+                  kind: 'time_check',
+                  label: 'Noch 2 Min. bis zum nächsten Termin',
+                });
+                liveSession.sendRealtimeInput({
+                  text: isDuForm
+                    ? "[LIVE-EREIGNIS: Zeitdruck / Hard Stop] Du schaust kurz auf die Uhr vor deinem nächsten Call. Sage freundlich und bestimmt auf Deutsch (max. 28 Wörter): ‚Wir haben noch zwei Minuten bis zu meinem nächsten Termin – kommen wir noch kurz zu deinen Fragen und deinem möglichen Startdatum.‘"
+                    : "[LIVE-EREIGNIS: Zeitdruck / Hard Stop] Du schaust kurz auf die Uhr vor deinem nächsten Call. Sage freundlich und bestimmt auf Deutsch (max. 28 Wörter): ‚Wir haben noch zwei Minuten bis zu meinem nächsten Termin – kommen wir noch kurz zu Ihren Fragen und dem möglichen Startdatum.‘",
+                });
+              }, 210_000);
+              frictionTimers.push(hardStopTimer);
+            }
+          }
+
+          return;
+        }
+
+        if (msg.type === 'trigger_screen_share' && liveSession && activeScenarioRef && !screenShareSent) {
+          screenShareSent = true;
+          const payload = await buildScreenSharePayload(activeScenarioRef);
+          if (!isClosing && liveSession) {
+            safeSend({ type: 'screen_share', payload });
+            liveSession.sendRealtimeInput({
+              text: `[LIVE-EREIGNIS: Bildschirmfreigabe] Du teilst jetzt deinen Bildschirm im Video-Call mit dem Titel "${payload.title}". Sage natürlich auf Deutsch (max. 28 Wörter): „Ich teile kurz meinen Bildschirm – schauen wir uns das gemeinsam an: ${payload.title}. Wie würden Sie hier vorgehen?“`,
+            });
+          }
           return;
         }
 

@@ -1,7 +1,7 @@
 import { Clock } from 'lucide-react';
 import type { PlanTier } from '../types.ts';
 
-export type AppView = 'hub' | 'interview' | 'vocab' | 'progress';
+export type AppView = 'hub' | 'interview' | 'vocab' | 'progress' | 'coach';
 
 interface TopBarProps {
   activeView: AppView;
@@ -40,6 +40,7 @@ export function TopBar({
     { id: 'hub', label: 'Alltag & Reisen' },
     { id: 'vocab', label: 'Wortschatz' },
     { id: 'progress', label: 'Fortschritt' },
+    { id: 'coach', label: 'Coach-Portal' },
   ];
 
   const isLow = remainingSeconds < 90;

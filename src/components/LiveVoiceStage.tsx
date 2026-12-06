@@ -18,12 +18,15 @@ import {
   MapPin,
   Mic,
   MicOff,
+  Monitor,
   PhoneOff,
   Play,
   RefreshCw,
   RotateCcw,
   Square,
+  TrendingUp,
   User,
+  Users,
   Video,
   Volume2,
   VolumeX,
@@ -33,11 +36,15 @@ import type {
   CefrLevel,
   ChatTurn,
   DachRegion,
+  NegotiationDealState,
+  PanelSpeakerId,
   PaywallReason,
   PlanTier,
   SavedSession,
   Scenario,
+  ScreenSharePayload,
   SessionEvaluation,
+  ShadowEvaluation,
   TeleprompterHints,
   VocabItem,
 } from '../types.ts';
@@ -50,7 +57,7 @@ import {
   startRoomAmbience,
 } from '../utils/ambientAudio.ts';
 import type { RoomAmbienceHandle } from '../utils/ambientAudio.ts';
-import { playGermanTts, stopActiveAudio } from '../utils/audio.ts';
+import { blobToBase64, playGermanTts, stopActiveAudio } from '../utils/audio.ts';
 import {
   authFetch,
   ensureSessionToken,
@@ -161,9 +168,15 @@ export function LiveVoiceStage({
   );
   const [isRefreshingHints, setIsRefreshingHints] = useState(false);
 
-  // Live objectives progress & Post-call HR Debrief state
+  // Live objectives progress, Panel Speaker, Screen-Share, Negotiation Deal Meter & Post-call HR Debrief state
   const [completedObjectiveIds, setCompletedObjectiveIds] = useState<string[]>([]);
   const [showObjectivesPanel, setShowObjectivesPanel] = useState(true);
+  const [activePanelSpeaker, setActivePanelSpeaker] = useState<PanelSpeakerId>('hr');
+  const [screenSharePayload, setScreenSharePayload] = useState<ScreenSharePayload | null>(null);
+  const [isScreenShareVisible, setIsScreenShareVisible] = useState(false);
+  const [dealState, setDealState] = useState<NegotiationDealState | null>(
+    () => scenario.initialDeal ?? null
+  );
   const [isEvaluating, setIsEvaluating] = useState(false);
   const [debriefLocked, setDebriefLocked] = useState(false);
   const [wasQuotaCutoff, setWasQuotaCutoff] = useState(false);
@@ -171,6 +184,10 @@ export function LiveVoiceStage({
   const [recordedTurns, setRecordedTurns] = useState<ChatTurn[]>([]);
   const [playingReplayKey, setPlayingReplayKey] = useState<string | null>(null);
   const [loadingTtsKey, setLoadingTtsKey] = useState<string | null>(null);
+  const [shadowRecordingIdx, setShadowRecordingIdx] = useState<number | null>(null);
+  const [shadowScoringIdx, setShadowScoringIdx] = useState<number | null>(null);
+  const [shadowResults, setShadowResults] = useState<Record<number, ShadowEvaluation>>({});
+  const [shadowErrors, setShadowErrors] = useState<Record<number, string>>({});
 
   const wsRef = useRef<WebSocket | null>(null);
   const liveSessionIdRef = useRef<string | null>(null);
@@ -211,6 +228,9 @@ export function LiveVoiceStage({
   const hasReachedLiveRef = useRef(false);
   const connectionAttemptRef = useRef(0);
   const isUnmountedRef = useRef(false);
+  const shadowRecorderRef = useRef<MediaRecorder | null>(null);
+  const shadowStreamRef = useRef<MediaStream | null>(null);
+  const shadowChunksRef = useRef<Blob[]>([]);
 
   useEffect(() => {
     isMutedRef.current = isMuted;
@@ -303,6 +323,24 @@ export function LiveVoiceStage({
       setMicLevel(0);
     };
   }, [sessionState]);
+
+  const stopShadowRecorder = useCallback(() => {
+    if (shadowRecorderRef.current && shadowRecorderRef.current.state !== 'inactive') {
+      try {
+        shadowRecorderRef.current.onstop = null;
+        shadowRecorderRef.current.stop();
+      } catch {
+        // ignore
+      }
+    }
+    shadowRecorderRef.current = null;
+    if (shadowStreamRef.current) {
+      shadowStreamRef.current.getTracks().forEach((t) => t.stop());
+      shadowStreamRef.current = null;
+    }
+    shadowChunksRef.current = [];
+    setShadowRecordingIdx(null);
+  }, []);
 
   const stopReplayPlayback = useCallback(() => {
     stopActiveAudio();
@@ -630,6 +668,13 @@ export function LiveVoiceStage({
                 strictness: scenario.strictness,
                 region: scenario.region,
                 companyName: scenario.companyName,
+                isPanelMode: scenario.isPanelMode,
+                secondaryPartnerName: scenario.secondaryPartnerName,
+                secondaryPartnerRole: scenario.secondaryPartnerRole,
+                isWarmupDrill: scenario.isWarmupDrill,
+                isNegotiation: scenario.isNegotiation,
+                screenShareEnabled: scenario.screenShareEnabled,
+                initialDeal: scenario.initialDeal,
               },
             })
           );
@@ -645,6 +690,9 @@ export function LiveVoiceStage({
               error?: string;
               kind?: string;
               label?: string;
+              speaker?: PanelSpeakerId;
+              payload?: ScreenSharePayload;
+              deal?: NegotiationDealState;
               liveSessionId?: string;
               remainingSeconds?: number;
               planTier?: PlanTier;
@@ -726,6 +774,13 @@ export function LiveVoiceStage({
               }
             } else if (msg.type === 'objectives' && Array.isArray(msg.completedObjectiveIds)) {
               setCompletedObjectiveIds(msg.completedObjectiveIds);
+            } else if (msg.type === 'panel_speaker' && (msg.speaker === 'hr' || msg.speaker === 'lead')) {
+              setActivePanelSpeaker(msg.speaker);
+            } else if (msg.type === 'screen_share' && msg.payload) {
+              setScreenSharePayload(msg.payload);
+              setIsScreenShareVisible(true);
+            } else if (msg.type === 'deal_update' && msg.deal) {
+              setDealState(msg.deal);
             } else if (msg.type === 'quota_update' || msg.type === 'quota') {
               if (typeof msg.remainingSeconds === 'number') {
                 setLiveBalanceSeconds(msg.remainingSeconds);
@@ -843,6 +898,7 @@ export function LiveVoiceStage({
       retryTimerRef.current = null;
     }
     stopReplayPlayback();
+    stopShadowRecorder();
     teardownMediaAndSocket();
     revokeAllAudioUrls();
 
@@ -851,6 +907,13 @@ export function LiveVoiceStage({
     setDebriefLocked(false);
     setWasQuotaCutoff(false);
     setCompletedObjectiveIds([]);
+    setActivePanelSpeaker('hr');
+    setScreenSharePayload(null);
+    setIsScreenShareVisible(false);
+    setDealState(scenario.initialDeal ?? null);
+    setShadowResults({});
+    setShadowErrors({});
+    setShadowScoringIdx(null);
     setRecordedTurns([]);
     setCallSeconds(0);
     setLiveCaptionText('');
@@ -872,11 +935,12 @@ export function LiveVoiceStage({
     hasEndedRef.current = false;
 
     void connectLiveAttempt(1);
-  }, [connectLiveAttempt, revokeAllAudioUrls, scenario, stopReplayPlayback, teardownMediaAndSocket]);
+  }, [connectLiveAttempt, revokeAllAudioUrls, scenario, stopReplayPlayback, stopShadowRecorder, teardownMediaAndSocket]);
 
   useEffect(() => {
     isUnmountedRef.current = false;
     stopReplayPlayback();
+    stopShadowRecorder();
     teardownMediaAndSocket();
     revokeAllAudioUrls();
     setErrorMessage(null);
@@ -884,6 +948,13 @@ export function LiveVoiceStage({
     setDebriefLocked(false);
     setWasQuotaCutoff(false);
     setCompletedObjectiveIds([]);
+    setActivePanelSpeaker('hr');
+    setScreenSharePayload(null);
+    setIsScreenShareVisible(false);
+    setDealState(scenario.initialDeal ?? null);
+    setShadowResults({});
+    setShadowErrors({});
+    setShadowScoringIdx(null);
     setRecordedTurns([]);
     setCallSeconds(0);
     setLiveCaptionText('');
@@ -904,6 +975,7 @@ export function LiveVoiceStage({
         window.clearTimeout(frictionTimerRef.current);
       }
       stopReplayPlayback();
+      stopShadowRecorder();
       teardownMediaAndSocket();
       revokeAllAudioUrls();
     };
@@ -1109,6 +1181,140 @@ export function LiveVoiceStage({
     }
   };
 
+  const handleTriggerOrToggleScreenShare = () => {
+    if (screenSharePayload) {
+      setIsScreenShareVisible((v) => !v);
+      return;
+    }
+    const ws = wsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify({ type: 'trigger_screen_share' }));
+    }
+  };
+
+  const handleToggleShadowRecord = async (idx: number, targetGerman: string) => {
+    if (shadowRecordingIdx === idx) {
+      if (shadowRecorderRef.current && shadowRecorderRef.current.state !== 'inactive') {
+        shadowRecorderRef.current.stop();
+      }
+      return;
+    }
+
+    stopReplayPlayback();
+    stopShadowRecorder();
+    setShadowErrors((prev) => {
+      const next = { ...prev };
+      delete next[idx];
+      return next;
+    });
+
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      setShadowErrors((prev) => ({
+        ...prev,
+        [idx]: 'Browser unterstützt keine Mikrofonaufnahme.',
+      }));
+      return;
+    }
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (isUnmountedRef.current) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
+      shadowStreamRef.current = stream;
+      const mimeType = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+        ? 'audio/webm;codecs=opus'
+        : MediaRecorder.isTypeSupported('audio/webm')
+          ? 'audio/webm'
+          : '';
+      const recorder = mimeType
+        ? new MediaRecorder(stream, { mimeType })
+        : new MediaRecorder(stream);
+      shadowChunksRef.current = [];
+      shadowRecorderRef.current = recorder;
+      setShadowRecordingIdx(idx);
+
+      recorder.ondataavailable = (ev) => {
+        if (ev.data.size > 0) {
+          shadowChunksRef.current.push(ev.data);
+        }
+      };
+
+      recorder.onstop = async () => {
+        const blobType = recorder.mimeType || 'audio/webm';
+        const recordedBlob = new Blob(shadowChunksRef.current, { type: blobType });
+        shadowChunksRef.current = [];
+        shadowRecorderRef.current = null;
+        if (shadowStreamRef.current) {
+          shadowStreamRef.current.getTracks().forEach((t) => t.stop());
+          shadowStreamRef.current = null;
+        }
+        setShadowRecordingIdx(null);
+
+        if (recordedBlob.size < 400) {
+          setShadowErrors((prev) => ({
+            ...prev,
+            [idx]: 'Aufnahme war zu kurz — bitte sprechen Sie den Satz laut nach.',
+          }));
+          return;
+        }
+
+        setShadowScoringIdx(idx);
+        try {
+          const audioBase64 = await blobToBase64(recordedBlob);
+          const transRes = await authFetch('/api/transcribe', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ audioBase64, mimeType: blobType }),
+          });
+          if (transRes.status === 402) {
+            throw new Error('Für weitere Sprach-Checks Gesprächsminuten freischalten.');
+          }
+          const transData = (await transRes.json()) as { text?: string; error?: string };
+          if (!transRes.ok || !transData.text?.trim()) {
+            throw new Error(transData.error || 'Sprache konnte nicht erkannt werden.');
+          }
+
+          const scoreRes = await authFetch('/api/simulate/shadow-score', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              targetGerman,
+              spokenGerman: transData.text.trim(),
+              register: scenario.register,
+            }),
+          });
+          const scoreData = (await scoreRes.json()) as ShadowEvaluation & { error?: string };
+          if (!scoreRes.ok) {
+            throw new Error(scoreData.error || 'Bewertung fehlgeschlagen.');
+          }
+          setShadowResults((prev) => ({ ...prev, [idx]: scoreData }));
+        } catch (err) {
+          setShadowErrors((prev) => ({
+            ...prev,
+            [idx]: err instanceof Error ? err.message : 'Auswertung fehlgeschlagen.',
+          }));
+        } finally {
+          setShadowScoringIdx((curr) => (curr === idx ? null : curr));
+        }
+      };
+
+      recorder.start();
+    } catch {
+      stopShadowRecorder();
+      setShadowErrors((prev) => ({
+        ...prev,
+        [idx]: 'Mikrofonzugriff für Shadow-Check nicht verfügbar.',
+      }));
+    }
+  };
+
+  const activeSpeakerDisplayName =
+    scenario.isPanelMode && activePanelSpeaker === 'lead'
+      ? scenario.secondaryPartnerName || 'Dr. Markus Hoffmann'
+      : scenario.partnerName;
+
   const recordedUserTurns = recordedTurns.filter((t) => t.role === 'user');
 
   const statusLabel =
@@ -1118,12 +1324,14 @@ export function LiveVoiceStage({
         ? 'Verbindung wird hergestellt…'
         : sessionState === 'live'
           ? isPartnerSpeaking
-            ? `${scenario.partnerName} spricht…`
+            ? `${activeSpeakerDisplayName} spricht…`
             : isMuted
               ? 'Mikrofon stummgeschaltet'
               : isInPersonScene
                 ? `${scenario.partnerName} steht bei Ihnen und hört zu`
-                : `${scenario.partnerName} hört zu`
+                : scenario.isPanelMode
+                  ? 'Panel hört zu (HR & Fachleitung)'
+                  : `${scenario.partnerName} hört zu`
           : sessionState === 'error'
             ? 'Verbindung unterbrochen'
             : 'Bereit';
@@ -1281,10 +1489,14 @@ export function LiveVoiceStage({
               )}
 
               {frictionNotice && (
-                <span className="inline-flex items-center gap-1.5 rounded-md border border-amber-400/45 bg-amber-950/85 px-2.5 py-1 text-[11px] font-medium text-amber-200">
-                  <AlertTriangle className="h-3 w-3 shrink-0" />
+                <div
+                  role="status"
+                  aria-live="polite"
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-amber-400/50 bg-amber-950/90 px-3 py-1 text-[11px] font-medium text-amber-100 shadow-md backdrop-blur-md"
+                >
+                  <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-300" />
                   <span>{frictionNotice}</span>
-                </span>
+                </div>
               )}
 
               <button
@@ -1372,64 +1584,321 @@ export function LiveVoiceStage({
               </div>
             )}
 
-            <div className="relative">
+            {/* Negotiation Target Deal Meter ("Verhandlungsstand") */}
+            {scenario.isNegotiation && dealState && sessionState !== 'lobby' && (
               <div
-                aria-hidden="true"
-                className={`absolute -inset-2.5 rounded-3xl transition-all duration-300 ${
-                  isPartnerSpeaking
-                    ? 'bg-emerald-400/20 ring-2 ring-emerald-400/80 shadow-[0_0_42px_rgba(52,211,153,0.35)]'
-                    : 'bg-white/5 ring-1 ring-white/15'
-                }`}
-              />
-              <img
-                src={scenario.portraitPath}
-                alt={`${scenario.partnerName}, ${scenario.partnerRole}`}
-                referrerPolicy="no-referrer"
-                className={`relative object-cover object-top shadow-2xl ${
-                  isInPersonScene
-                    ? 'h-64 w-64 sm:h-72 sm:w-72 rounded-3xl'
-                    : 'h-60 w-60 sm:h-72 sm:w-72 rounded-2xl'
-                }`}
-              />
-
-              {sessionState === 'live' && (
+                aria-label="Verhandlungsstand"
+                className="mb-5 w-full max-w-xs text-left lg:mb-0 lg:absolute lg:top-3 lg:left-6 z-20"
+              >
                 <div
-                  className={`absolute bottom-3 left-1/2 -translate-x-1/2 inline-flex items-center gap-2 rounded-full px-3 py-1 text-[11px] font-medium backdrop-blur-md transition-colors ${
-                    isPartnerSpeaking
-                      ? 'bg-emerald-950/85 text-emerald-200 border border-emerald-400/40'
-                      : 'bg-slate-950/75 text-slate-300 border border-white/15'
+                  className={`rounded-xl border p-3.5 backdrop-blur-md shadow-lg ${
+                    dealState.won
+                      ? 'border-emerald-400/50 bg-emerald-950/85'
+                      : 'border-white/15 bg-slate-900/85'
                   }`}
                 >
-                  <span className="flex items-end gap-0.5 h-3">
-                    {[0.45, 0.9, 0.65].map((w, i) => (
-                      <span
-                        key={i}
-                        style={{
-                          height: isPartnerSpeaking ? `${Math.round(w * 12)}px` : '3px',
-                        }}
-                        className={`w-0.5 rounded-full transition-all duration-150 ${
-                          isPartnerSpeaking ? 'bg-emerald-400 animate-pulse' : 'bg-slate-400'
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-white">
+                      <TrendingUp className="h-3.5 w-3.5 text-sky-400" />
+                      <span>Deal-Meter (Verhandlung)</span>
+                    </span>
+                    {dealState.won && (
+                      <span className="text-[11px] font-semibold text-emerald-300">
+                        Ziel erreicht!
+                      </span>
+                    )}
+                  </div>
+
+                  <div className="mt-2.5 grid grid-cols-2 gap-2 text-[11px]">
+                    <div className="rounded-lg border border-white/10 bg-slate-950/60 px-2.5 py-1.5">
+                      <span className="text-slate-400">Brutto/Jahr</span>
+                      <p className="mt-0.5 font-mono font-semibold text-white tabular-nums">
+                        {dealState.salaryEuro.toLocaleString('de-DE')} €
+                      </p>
+                      <span className="text-[10px] text-sky-300">
+                        Ziel: {dealState.targetSalaryEuro.toLocaleString('de-DE')} €
+                      </span>
+                    </div>
+                    <div className="rounded-lg border border-white/10 bg-slate-950/60 px-2.5 py-1.5">
+                      <span className="text-slate-400">Urlaub</span>
+                      <p className="mt-0.5 font-mono font-semibold text-white tabular-nums">
+                        {dealState.vacationDays} Tage
+                      </p>
+                      <span className="text-[10px] text-sky-300">
+                        Ziel: {dealState.targetVacationDays} Tage
+                      </span>
+                    </div>
+                    <div className="rounded-lg border border-white/10 bg-slate-950/60 px-2.5 py-1.5">
+                      <span className="text-slate-400">Homeoffice</span>
+                      <p className="mt-0.5 font-mono font-semibold text-white tabular-nums">
+                        {dealState.remoteDays} T/W
+                      </p>
+                      <span className="text-[10px] text-sky-300">
+                        Ziel: {dealState.targetRemoteDays} T/W
+                      </span>
+                    </div>
+                    <div className="rounded-lg border border-white/10 bg-slate-950/60 px-2.5 py-1.5">
+                      <span className="text-slate-400">Überstunden</span>
+                      <p className="mt-0.5 font-medium text-white truncate">
+                        {dealState.overtimeRule === 'freizeitausgleich'
+                          ? 'Freizeitausgleich'
+                          : 'Abgegolten'}
+                      </p>
+                      <span className="text-[10px] text-sky-300">Ziel: Ausgleich</span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            )}
+
+            {/* Main Speaker Stage: Optional Screen-Share Split-View + Single or Dual-Tile Panel Mode */}
+            {screenSharePayload && isScreenShareVisible && sessionState === 'live' ? (
+              <div className="grid w-full max-w-5xl grid-cols-1 gap-5 lg:grid-cols-12 items-center">
+                <div className="lg:col-span-7 rounded-2xl border border-sky-400/35 bg-slate-900/95 p-5 text-left shadow-2xl backdrop-blur-md">
+                  <div className="flex items-start justify-between gap-3 border-b border-white/10 pb-3">
+                    <div className="flex items-center gap-2">
+                      <Monitor className="h-4 w-4 text-sky-400 shrink-0" />
+                      <div>
+                        <p className="text-[11px] font-semibold uppercase tracking-wider text-sky-300">
+                          Bildschirmfreigabe ·{' '}
+                          {screenSharePayload.mode === 'cv'
+                            ? 'Lebenslauf-Walkthrough'
+                            : 'Fallstudie'}
+                        </p>
+                        <h3 className="text-sm font-semibold text-white">
+                          {screenSharePayload.title}
+                        </h3>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setIsScreenShareVisible(false)}
+                      className="rounded-lg border border-white/15 bg-white/5 px-2.5 py-1 text-[11px] font-medium text-slate-200 hover:bg-white/15 cursor-pointer shrink-0"
+                    >
+                      Freigabe schließen
+                    </button>
+                  </div>
+
+                  <p className="mt-3 text-xs font-medium text-slate-300">
+                    {screenSharePayload.subtitle}
+                  </p>
+                  <div className="mt-2.5 rounded-xl border border-white/10 bg-slate-950/80 p-3.5 text-xs leading-relaxed text-slate-100">
+                    {screenSharePayload.body}
+                  </div>
+                  {screenSharePayload.bullets.length > 0 && (
+                    <ul className="mt-3 space-y-1.5 text-xs text-slate-200">
+                      {screenSharePayload.bullets.map((bullet, idx) => (
+                        <li key={idx} className="flex items-start gap-2">
+                          <span className="mt-1.5 h-1.5 w-1.5 rounded-full bg-sky-400 shrink-0" />
+                          <span>{bullet}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+
+                <div className="lg:col-span-5 flex flex-col items-center gap-3">
+                  {scenario.isPanelMode ? (
+                    <div className="grid grid-cols-2 gap-3 w-full">
+                      {[
+                        {
+                          id: 'hr' as const,
+                          name: scenario.partnerName,
+                          role: scenario.partnerRole,
+                          src: scenario.portraitPath,
+                        },
+                        {
+                          id: 'lead' as const,
+                          name: scenario.secondaryPartnerName || 'Dr. Markus Hoffmann',
+                          role: scenario.secondaryPartnerRole || 'Abteilungsleiter',
+                          src:
+                            scenario.secondaryPortraitPath ||
+                            '/src/assets/images/portrait_hoffmann_1796501470257.jpg',
+                        },
+                      ].map((person) => {
+                        const isSpeakingNow = isPartnerSpeaking && activePanelSpeaker === person.id;
+                        return (
+                          <div
+                            key={person.id}
+                            className={`relative overflow-hidden rounded-xl border p-2 bg-slate-900/80 transition-all ${
+                              isSpeakingNow
+                                ? 'border-emerald-400 ring-2 ring-emerald-400/60'
+                                : activePanelSpeaker === person.id
+                                  ? 'border-sky-400/50'
+                                  : 'border-white/15 opacity-85'
+                            }`}
+                          >
+                            <img
+                              src={person.src}
+                              alt={`${person.name}, ${person.role}`}
+                              referrerPolicy="no-referrer"
+                              className="h-36 w-full rounded-lg object-cover object-top"
+                            />
+                            <p className="mt-2 text-xs font-semibold text-white truncate">
+                              {person.name}
+                            </p>
+                            <p className="text-[10px] text-slate-300 truncate">{person.role}</p>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <div className="relative">
+                      <div
+                        aria-hidden="true"
+                        className={`absolute -inset-2 rounded-2xl transition-all duration-300 ${
+                          isPartnerSpeaking
+                            ? 'bg-emerald-400/20 ring-2 ring-emerald-400/80'
+                            : 'bg-white/5 ring-1 ring-white/15'
                         }`}
                       />
-                    ))}
-                  </span>
-                  <span>{isPartnerSpeaking ? 'Spricht…' : 'Hört zu'}</span>
+                      <img
+                        src={scenario.portraitPath}
+                        alt={`${scenario.partnerName}, ${scenario.partnerRole}`}
+                        referrerPolicy="no-referrer"
+                        className="relative h-48 w-48 rounded-2xl object-cover object-top shadow-2xl"
+                      />
+                    </div>
+                  )}
                 </div>
-              )}
-            </div>
+              </div>
+            ) : scenario.isPanelMode ? (
+              <>
+                <div className="flex flex-wrap items-center justify-center gap-6">
+                  {[
+                    {
+                      id: 'hr' as const,
+                      name: scenario.partnerName,
+                      role: scenario.partnerRole,
+                      src: scenario.portraitPath,
+                    },
+                    {
+                      id: 'lead' as const,
+                      name: scenario.secondaryPartnerName || 'Dr. Markus Hoffmann',
+                      role: scenario.secondaryPartnerRole || 'Abteilungsleiter',
+                      src:
+                        scenario.secondaryPortraitPath ||
+                        '/src/assets/images/portrait_hoffmann_1796501470257.jpg',
+                    },
+                  ].map((person) => {
+                    const isActiveTile = activePanelSpeaker === person.id;
+                    const isSpeakingTile = isPartnerSpeaking && isActiveTile;
+                    return (
+                      <div key={person.id} className="flex flex-col items-center">
+                        <div className="relative">
+                          <div
+                            aria-hidden="true"
+                            className={`absolute -inset-2 rounded-3xl transition-all duration-300 ${
+                              isSpeakingTile
+                                ? 'bg-emerald-400/20 ring-2 ring-emerald-400/80 shadow-[0_0_36px_rgba(52,211,153,0.35)]'
+                                : isActiveTile
+                                  ? 'bg-sky-400/10 ring-1 ring-sky-400/50'
+                                  : 'bg-white/5 ring-1 ring-white/15 opacity-85'
+                            }`}
+                          />
+                          <img
+                            src={person.src}
+                            alt={`${person.name}, ${person.role}`}
+                            referrerPolicy="no-referrer"
+                            className="relative h-48 w-48 sm:h-56 sm:w-56 rounded-2xl object-cover object-top shadow-2xl"
+                          />
+                          {sessionState === 'live' && (
+                            <div
+                              className={`absolute bottom-2.5 left-1/2 -translate-x-1/2 inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-medium backdrop-blur-md ${
+                                isSpeakingTile
+                                  ? 'bg-emerald-950/90 text-emerald-200 border border-emerald-400/40'
+                                  : 'bg-slate-950/75 text-slate-300 border border-white/15'
+                              }`}
+                            >
+                              <span>{isSpeakingTile ? 'Spricht…' : 'Hört zu'}</span>
+                            </div>
+                          )}
+                        </div>
+                        <p className="mt-3 text-sm font-semibold text-white">{person.name}</p>
+                        <p className="text-xs text-slate-300">{person.role}</p>
+                      </div>
+                    );
+                  })}
+                </div>
 
-            <div className="mt-5">
-              <h2 className="font-display text-2xl font-semibold text-white">
-                {sessionState === 'lobby'
-                  ? isInPersonScene
-                    ? `Bereit für die Situation mit ${scenario.partnerName}?`
-                    : `Bereit für das Gespräch mit ${scenario.partnerName}?`
-                  : scenario.partnerName}
-              </h2>
-              <p className="mt-0.5 text-sm text-slate-300">
-                {scenario.partnerRole} · {scenario.companyName || scenario.location}
-              </p>
-            </div>
+                <div className="mt-4">
+                  <h2 className="inline-flex items-center gap-2 font-display text-xl font-semibold text-white">
+                    <Users className="h-4 w-4 text-sky-400" />
+                    <span>
+                      {sessionState === 'lobby'
+                        ? `Bereit für das Panel-Interview mit ${scenario.partnerName} & ${
+                            scenario.secondaryPartnerName || 'Dr. Markus Hoffmann'
+                          }?`
+                        : 'Panel-Gespräch (HR & Fachleitung)'}
+                    </span>
+                  </h2>
+                  <p className="mt-0.5 text-xs text-slate-300">
+                    {scenario.companyName || scenario.location}
+                  </p>
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="relative">
+                  <div
+                    aria-hidden="true"
+                    className={`absolute -inset-2.5 rounded-3xl transition-all duration-300 ${
+                      isPartnerSpeaking
+                        ? 'bg-emerald-400/20 ring-2 ring-emerald-400/80 shadow-[0_0_42px_rgba(52,211,153,0.35)]'
+                        : 'bg-white/5 ring-1 ring-white/15'
+                    }`}
+                  />
+                  <img
+                    src={scenario.portraitPath}
+                    alt={`${scenario.partnerName}, ${scenario.partnerRole}`}
+                    referrerPolicy="no-referrer"
+                    className={`relative object-cover object-top shadow-2xl ${
+                      isInPersonScene
+                        ? 'h-64 w-64 sm:h-72 sm:w-72 rounded-3xl'
+                        : 'h-60 w-60 sm:h-72 sm:w-72 rounded-2xl'
+                    }`}
+                  />
+
+                  {sessionState === 'live' && (
+                    <div
+                      className={`absolute bottom-3 left-1/2 -translate-x-1/2 inline-flex items-center gap-2 rounded-full px-3 py-1 text-[11px] font-medium backdrop-blur-md transition-colors ${
+                        isPartnerSpeaking
+                          ? 'bg-emerald-950/85 text-emerald-200 border border-emerald-400/40'
+                          : 'bg-slate-950/75 text-slate-300 border border-white/15'
+                      }`}
+                    >
+                      <span className="flex items-end gap-0.5 h-3">
+                        {[0.45, 0.9, 0.65].map((w, i) => (
+                          <span
+                            key={i}
+                            style={{
+                              height: isPartnerSpeaking ? `${Math.round(w * 12)}px` : '3px',
+                            }}
+                            className={`w-0.5 rounded-full transition-all duration-150 ${
+                              isPartnerSpeaking ? 'bg-emerald-400 animate-pulse' : 'bg-slate-400'
+                            }`}
+                          />
+                        ))}
+                      </span>
+                      <span>{isPartnerSpeaking ? 'Spricht…' : 'Hört zu'}</span>
+                    </div>
+                  )}
+                </div>
+
+                <div className="mt-5">
+                  <h2 className="font-display text-2xl font-semibold text-white">
+                    {sessionState === 'lobby'
+                      ? isInPersonScene
+                        ? `Bereit für die Situation mit ${scenario.partnerName}?`
+                        : `Bereit für das Gespräch mit ${scenario.partnerName}?`
+                      : scenario.partnerName}
+                  </h2>
+                  <p className="mt-0.5 text-sm text-slate-300">
+                    {scenario.partnerRole} · {scenario.companyName || scenario.location}
+                  </p>
+                </div>
+              </>
+            )}
 
             {sessionState === 'lobby' && (
               <div className="mt-6 w-full max-w-md rounded-2xl border border-white/15 bg-slate-900/85 p-5 text-left backdrop-blur-md shadow-xl">
@@ -1527,7 +1996,7 @@ export function LiveVoiceStage({
                 {liveCaptionText ? (
                   <span>
                     <strong className="font-medium text-sky-300">
-                      {scenario.partnerName}:{' '}
+                      {activeSpeakerDisplayName}:{' '}
                     </strong>
                     {liveCaptionText}
                   </span>
@@ -1825,6 +2294,28 @@ export function LiveVoiceStage({
                     <span>Notizen / Hilfe</span>
                   </button>
 
+                  {!isInPersonScene && !scenario.isWarmupDrill && !scenario.isNegotiation && (
+                    <button
+                      type="button"
+                      onClick={handleTriggerOrToggleScreenShare}
+                      disabled={sessionState !== 'live'}
+                      className={`inline-flex h-11 items-center gap-2 rounded-lg border px-4 text-xs sm:text-sm font-medium transition-colors whitespace-nowrap shrink-0 disabled:opacity-40 cursor-pointer ${
+                        isScreenShareVisible
+                          ? 'border-sky-400/50 bg-sky-500/20 text-sky-100 hover:bg-sky-500/30'
+                          : 'border-white/20 bg-white/10 text-white hover:bg-white/20'
+                      }`}
+                    >
+                      <Monitor className="h-4 w-4" />
+                      <span>
+                        {screenSharePayload
+                          ? isScreenShareVisible
+                            ? 'Freigabe ausblenden'
+                            : 'Freigabe zeigen'
+                          : 'Fallstudie teilen'}
+                      </span>
+                    </button>
+                  )}
+
                   <button
                     type="button"
                     onClick={startLiveEncounter}
@@ -2072,6 +2563,10 @@ export function LiveVoiceStage({
                       const isPlayingUser = playingReplayKey === userKey;
                       const isPlayingNative = playingReplayKey === nativeKey;
                       const isLoadingNative = loadingTtsKey === nativeKey;
+                      const isShadowRecording = shadowRecordingIdx === idx;
+                      const isShadowScoring = shadowScoringIdx === idx;
+                      const shadowResult = shadowResults[idx];
+                      const shadowError = shadowErrors[idx];
 
                       return (
                         <div
@@ -2113,29 +2608,59 @@ export function LiveVoiceStage({
                             </div>
 
                             <div className="rounded-lg border border-sky-200 bg-sky-50/40 p-3.5">
-                              <div className="flex items-center justify-between gap-2">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
                                 <span className="text-[11px] font-medium text-sky-800">
                                   Muttersprachler-Upgrade
                                 </span>
-                                <button
-                                  type="button"
-                                  disabled={isLoadingNative}
-                                  onClick={() =>
-                                    handleToggleNativeTts(nativeKey, upgrade.nativeUpgrade)
-                                  }
-                                  className="inline-flex items-center gap-1.5 rounded-md border border-sky-200 bg-white px-2.5 py-1 text-[11px] font-medium text-sky-800 hover:bg-sky-50 disabled:opacity-50 cursor-pointer"
-                                >
-                                  {isLoadingNative ? (
-                                    <Loader2 className="h-3 w-3 animate-spin" />
-                                  ) : isPlayingNative ? (
-                                    <Square className="h-3 w-3 fill-current text-rose-600" />
-                                  ) : (
-                                    <Volume2 className="h-3.5 w-3.5 text-sky-700" />
-                                  )}
-                                  <span>
-                                    {isPlayingNative ? 'Stopp' : 'Muttersprachler-Version'}
-                                  </span>
-                                </button>
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    disabled={isLoadingNative}
+                                    onClick={() =>
+                                      handleToggleNativeTts(nativeKey, upgrade.nativeUpgrade)
+                                    }
+                                    className="inline-flex items-center gap-1.5 rounded-md border border-sky-200 bg-white px-2.5 py-1 text-[11px] font-medium text-sky-800 hover:bg-sky-50 disabled:opacity-50 cursor-pointer"
+                                  >
+                                    {isLoadingNative ? (
+                                      <Loader2 className="h-3 w-3 animate-spin" />
+                                    ) : isPlayingNative ? (
+                                      <Square className="h-3 w-3 fill-current text-rose-600" />
+                                    ) : (
+                                      <Volume2 className="h-3.5 w-3.5 text-sky-700" />
+                                    )}
+                                    <span>
+                                      {isPlayingNative ? 'Stopp' : 'Vorlesen'}
+                                    </span>
+                                  </button>
+
+                                  <button
+                                    type="button"
+                                    disabled={isShadowScoring}
+                                    onClick={() =>
+                                      handleToggleShadowRecord(idx, upgrade.nativeUpgrade)
+                                    }
+                                    className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[11px] font-medium transition-colors disabled:opacity-50 cursor-pointer ${
+                                      isShadowRecording
+                                        ? 'border-rose-300 bg-rose-50 text-rose-800 hover:bg-rose-100'
+                                        : 'border-emerald-200 bg-emerald-50 text-emerald-900 hover:bg-emerald-100'
+                                    }`}
+                                  >
+                                    {isShadowScoring ? (
+                                      <Loader2 className="h-3 w-3 animate-spin" />
+                                    ) : isShadowRecording ? (
+                                      <Square className="h-3 w-3 fill-current text-rose-600" />
+                                    ) : (
+                                      <Mic className="h-3 w-3 text-emerald-700" />
+                                    )}
+                                    <span>
+                                      {isShadowScoring
+                                        ? 'Wird geprüft…'
+                                        : isShadowRecording
+                                          ? 'Aufnahme stoppen'
+                                          : 'Nachsprechen'}
+                                    </span>
+                                  </button>
+                                </div>
                               </div>
                               <p className="mt-2 text-sm font-medium leading-relaxed text-slate-950">
                                 „{upgrade.nativeUpgrade}“
@@ -2146,6 +2671,39 @@ export function LiveVoiceStage({
                           <p className="mt-2.5 text-xs leading-relaxed text-slate-600">
                             {upgrade.explanation}
                           </p>
+
+                          {shadowError && (
+                            <p className="mt-2 text-xs text-rose-700">{shadowError}</p>
+                          )}
+
+                          {shadowResult && (
+                            <div className="mt-3 rounded-lg border border-emerald-200 bg-white p-3 text-xs">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <span className="font-semibold text-slate-900">
+                                  Shadow &amp; Re-Speak Auswertung
+                                </span>
+                                <span
+                                  className={`rounded-md px-2 py-0.5 font-mono text-xs font-bold tabular-nums ${
+                                    shadowResult.score >= 80
+                                      ? 'bg-emerald-100 text-emerald-900'
+                                      : shadowResult.score >= 60
+                                        ? 'bg-sky-100 text-sky-900'
+                                        : 'bg-amber-100 text-amber-900'
+                                  }`}
+                                >
+                                  {shadowResult.score} % Übereinstimmung
+                                </span>
+                              </div>
+                              <p className="mt-1.5 text-slate-500">
+                                Erkannt: <span className="text-slate-800">„{shadowResult.spokenTranscript}“</span>
+                              </p>
+                              <p className="mt-1 text-slate-700">{shadowResult.accuracyNote}</p>
+                              <p className="mt-1 text-slate-600">
+                                <strong className="font-medium text-slate-800">Sprechmelodie: </strong>
+                                {shadowResult.cadenceNote}
+                              </p>
+                            </div>
+                          )}
                         </div>
                       );
                     })}

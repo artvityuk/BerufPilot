@@ -132,6 +132,47 @@ export const SCENARIOS: Scenario[] = [
     ],
   },
   {
+    id: 'panel-interview-round2',
+    title: '2. Runde: Panel-Interview (HR + Fachleitung)',
+    subtitle: 'Zwei Gesprächspartner: Kultur- & Gehaltsfit mit HR plus fachliche Tiefe mit dem Team Lead',
+    category: 'Beruf & Interview',
+    recommendedLevels: 'B2–C1',
+    register: 'Sie-Form',
+    location: 'München · Finalrunde im Video-Call',
+    partnerName: 'Sabine Weber',
+    partnerRole: 'Senior HR Partner',
+    secondaryPartnerName: 'Dr. Markus Hoffmann',
+    secondaryPartnerRole: 'Abteilungsleiter',
+    secondaryPortraitPath: '/src/assets/images/portrait_hoffmann_1796501470257.jpg',
+    voiceName: 'Kore',
+    voiceStyle: 'Professional dual-speaker German corporate panel alternating between HR partner and engineering lead',
+    imagePath: '/src/assets/images/scenario_job_interview_1796501097511.jpg',
+    portraitPath: '/src/assets/images/portrait_hr_klein_1796501679915.jpg',
+    isPanelMode: true,
+    screenShareEnabled: true,
+    briefing:
+      'Typisches Zweitgespräch in DACH-Unternehmen mit zwei Entscheidern gleichzeitig: Sabine Weber (HR) prüft Motivation, Kulturfit und Kündigungsfrist, während Dr. Markus Hoffmann (Fachleitung) per Bildschirmfreigabe eine kurze Fallstudie oder Ihren Lebenslauf vertieft.',
+    objectives: [
+      { id: 'panel-1', label: 'Beide Gesprächspartner souverän ansprechen und abholen' },
+      { id: 'panel-2', label: 'Fachliche Fallstudie bzw. CV-Rückfrage konkret und strukturiert lösen' },
+      { id: 'panel-3', label: 'Kündigungsfrist, Startdatum und eigene Fragen klar verhandeln' },
+    ],
+    starterPhrases: [
+      {
+        german: 'Guten Tag Frau Weber, guten Tag Herr Dr. Hoffmann — vielen Dank für die Einladung in die zweite Runde.',
+        english: 'Hello Ms. Weber, hello Dr. Hoffmann — thank you for inviting me to the second round.',
+      },
+      {
+        german: 'Auf die Frage zur Fallstudie gehe ich gerne Schritt für Schritt ein.',
+        english: 'I would be happy to walk through the case study question step by step.',
+      },
+      {
+        german: 'Meine Kündigungsfrist beträgt aktuell drei Monate zum Monatsende.',
+        english: 'My current notice period is three months to the end of the month.',
+      },
+    ],
+  },
+  {
     id: 'contract-salary-negotiation',
     title: 'Gehalts- & Vertragsverhandlung',
     subtitle: 'Bruttojahresgehalt, Probezeit, Urlaubstage & Homeoffice diplomatisch verhandeln',
@@ -145,6 +186,17 @@ export const SCENARIOS: Scenario[] = [
     voiceStyle: 'Composed, businesslike German senior director negotiating employment terms',
     imagePath: '/src/assets/images/scenario_contract_negotiation_1796501680221.jpg',
     portraitPath: '/src/assets/images/portrait_director_lehmann_1796501680539.jpg',
+    isNegotiation: true,
+    initialDeal: {
+      salaryEuro: 70000,
+      targetSalaryEuro: 78000,
+      vacationDays: 28,
+      targetVacationDays: 30,
+      remoteDays: 2,
+      targetRemoteDays: 3,
+      overtimeRule: 'abgegolten',
+      won: false,
+    },
     faceLandmarks: {
       leftEye: { x: 0.460, y: 0.355 },
       rightEye: { x: 0.532, y: 0.355 },
@@ -153,11 +205,11 @@ export const SCENARIOS: Scenario[] = [
       zoom: 1.26,
     },
     briefing:
-      'Sie haben grundsätzlich überzeugt, jetzt geht es um das Vertragsangebot. Verhandeln Sie souverän und höflich über das Bruttojahresgehalt, ein Umzugsbudget (Relocation), 30 Urlaubstage oder die Homeoffice-Regelung nach der Probezeit.',
+      'Sie haben ein schriftliches Vertragsangebot vorliegen (70.000 € Brutto, 28 Urlaubstage, 2 Homeoffice-Tage, Überstunden teilweise abgegolten). Verhandeln Sie diplomatisch, aber bestimmt Zugeständnisse beim Zielgehalt, 30 Urlaubstagen, 3 Remote-Tagen oder Freizeitausgleich.',
     objectives: [
       { id: 'neg-1', label: 'Gehaltsvorstellung mit Marktwert und Erfahrung ruhig begründen' },
-      { id: 'neg-2', label: 'Konditionen wie Urlaubstage, Homeoffice oder Relocation ansprechen' },
-      { id: 'neg-3', label: 'Einen verbindlichen nächsten Schritt für den Vertrag vereinbaren' },
+      { id: 'neg-2', label: 'Konditionen (Urlaubstage, Homeoffice oder Überstundenausgleich) verhandeln' },
+      { id: 'neg-3', label: 'Ein konkretes Zugeständnis ohne Spannungsbruch erzielen' },
     ],
     starterPhrases: [
       {
@@ -165,12 +217,12 @@ export const SCENARIOS: Scenario[] = [
         english: 'Thank you for the offer — the role is an excellent fit for me.',
       },
       {
-        german: 'Auf Basis meiner Erfahrung hatte ich mir ein Jahresbrutto von 68.000 Euro vorgestellt.',
-        english: 'Based on my experience, I had an annual gross salary of 68,000 euros in mind.',
+        german: 'Auf Basis meiner Erfahrung hatte ich mir ein Jahresbrutto von 78.000 Euro vorgestellt.',
+        english: 'Based on my experience, I had an annual gross salary of 78,000 euros in mind.',
       },
       {
-        german: 'Gibt es beim Thema Relocation-Unterstützung oder Weiterbildungsbudget noch Spielraum?',
-        english: 'Is there any flexibility regarding relocation support or a training budget?',
+        german: 'Gibt es beim Thema Urlaubstage, Homeoffice oder Überstundenregelung noch Spielraum?',
+        english: 'Is there any flexibility regarding vacation days, remote work, or overtime rules?',
       },
     ],
   },
@@ -345,3 +397,42 @@ export const SCENARIOS: Scenario[] = [
     ],
   },
 ];
+
+export const WARMUP_DRILL_SCENARIO: Scenario = {
+  id: 'warmup-ritual',
+  title: '5-Minuten Warm-Up vor dem echten Call',
+  subtitle: 'Aussprache lockern, deutsche Reflexe aktivieren und souverän ins Interview starten',
+  category: 'Beruf & Interview',
+  recommendedLevels: 'A2–C1',
+  register: 'Sie-Form',
+  location: 'Warm-Up Studio · 15 Min. vor Ihrem Call',
+  partnerName: 'Sabine Weber',
+  partnerRole: 'Interview- & Aussprache-Coach',
+  voiceName: 'Kore',
+  voiceStyle: 'Energetic, encouraging German interview coach running quick pre-call speaking drills',
+  imagePath: '/src/assets/images/scenario_hr_screening_1796501679413.jpg',
+  portraitPath: '/src/assets/images/portrait_hr_klein_1796501679915.jpg',
+  isWarmupDrill: true,
+  callerBadge: 'Quick Warm-Up · 3-Minuten-Audio-Drill',
+  briefing:
+    'Schalten Sie Ihr Gehirn in 3 Minuten vom Englischen aufs Deutsche um: 1) Lockere Zungenbrecher für klare Konsonanten, 2) Schnelle Small-Talk-Reflexe für die ersten 30 Sekunden, 3) Ihr knackiger 2-Satz-Elevator-Pitch.',
+  objectives: [
+    { id: 'warm-1', label: 'Runde 1: Zwei deutsche Zungenbrecher laut und deutlich sprechen' },
+    { id: 'warm-2', label: 'Runde 2: Schnelle Small-Talk-Einstiege ohne Pause parieren' },
+    { id: 'warm-3', label: 'Runde 3: Knackiger 2-Satz-Pitch zur aktuellen Rolle & Motivation' },
+  ],
+  starterPhrases: [
+    {
+      german: 'Fischers Fritz fischt frische Fische — frische Fische fischt Fischers Fritz.',
+      english: 'Articulation warm-up for clear German "sch" and "fr" sounds.',
+    },
+    {
+      german: 'Danke, mir geht es gut — ich freue mich sehr auf unser Gespräch heute!',
+      english: 'Thank you, I am doing well — I am really looking forward to our talk today!',
+    },
+    {
+      german: 'Kurz zu mir: Ich bringe vier Jahre Praxiserfahrung mit und möchte genau dieses Know-how bei Ihnen einbringen.',
+      english: 'Briefly about me: I bring four years of hands-on experience and want to contribute that expertise to your team.',
+    },
+  ],
+};
