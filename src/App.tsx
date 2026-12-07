@@ -267,6 +267,7 @@ export default function App() {
             savedSessions={savedSessions}
             onLaunchAssignedScenario={handleLaunchAssignedScenario}
             onQuotaSynced={() => void syncAuthQuota()}
+            onOpenPaywall={() => openPaywall('top_up')}
           />
         ) : (
           <ScenarioHub

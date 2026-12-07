@@ -55,6 +55,7 @@ const STRIPE_SECRET_KEY = process.env.STRIPE_SECRET_KEY?.trim() || '';
 const STRIPE_WEBHOOK_SECRET = process.env.STRIPE_WEBHOOK_SECRET?.trim() || '';
 const STRIPE_PRICE_RELOCATION = process.env.STRIPE_PRICE_RELOCATION?.trim() || '';
 const STRIPE_PRICE_CAREER_PRO = process.env.STRIPE_PRICE_CAREER_PRO?.trim() || '';
+const COACH_ADMIN_KEY = process.env.COACH_ADMIN_KEY?.trim() || '';
 
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000;
 const FREE_TRIAL_SECONDS = 4 * 60; // 4-minute starter screening call quota for anonymous free trials
@@ -69,13 +70,13 @@ const PLAN_PACKAGES: Record<
   relocation: {
     seconds: 3600, // 60 minutes
     amountCents: 1499, // $14.99
-    name: 'BrufBuddy Relocation Pass (60 Min.)',
+    name: 'BerufBuddy Relocation Pass (60 Min.)',
     priceEnv: STRIPE_PRICE_RELOCATION,
   },
   career_pro: {
     seconds: 9000, // 150 minutes
     amountCents: 2499, // $24.99
-    name: 'BrufBuddy Career Pro (150 Min.)',
+    name: 'BerufBuddy Career Pro (150 Min.)',
     priceEnv: STRIPE_PRICE_CAREER_PRO,
   },
 };
@@ -461,7 +462,7 @@ async function verifyToken(
     }
   }
 
-  // 2. Signed BerufPilot session token
+  // 2. Signed BerufBuddy session token
   if (parts.length !== 2) return null;
   try {
     const [payloadB64, sigB64] = parts;
@@ -504,7 +505,7 @@ function extractTokenFromHttpRequest(req: http.IncomingMessage): string | null {
   const wsProto = req.headers['sec-websocket-protocol'];
   if (typeof wsProto === 'string') {
     const tokens = wsProto.split(',').map((s) => s.trim());
-    if (tokens.length >= 2 && tokens[0] === 'berufpilot-auth' && tokens[1]) {
+    if (tokens.length >= 2 && tokens[0] === 'berufbuddy-auth' && tokens[1]) {
       return tokens[1];
     }
   }
@@ -1718,48 +1719,83 @@ app.post(
 );
 
 // B2B / Relocation Agency & Language School Coach Portal endpoints
-app.get('/api/coach/overview', requireAuthAllowZeroQuota, (_req: Request, res: Response) => {
-  const promos = Array.from(coachPromoStore.values())
-    .sort((a, b) => b.createdAt - a.createdAt)
-    .slice(0, 20);
-  const assignments = [...coachAssignmentStore].reverse().slice(0, 30);
-  res.json({ promos, assignments });
-});
+function isAuthorizedCoachAdmin(req: AuthenticatedRequest): boolean {
+  const headerVal = req.headers['x-coach-admin-key'];
+  const providedKey = typeof headerVal === 'string' ? headerVal.trim() : '';
+  if (COACH_ADMIN_KEY && providedKey) {
+    const expectedBuf = Buffer.from(COACH_ADMIN_KEY, 'utf8');
+    const actualBuf = Buffer.from(providedKey, 'utf8');
+    if (
+      expectedBuf.length === actualBuf.length &&
+      crypto.timingSafeEqual(expectedBuf, actualBuf)
+    ) {
+      return true;
+    }
+  }
+  return req.authSession?.planTier === 'career_pro';
+}
 
-app.post('/api/coach/codes', requireAuthAllowZeroQuota, (req: Request, res: Response) => {
-  const { coachOrg, planTier = 'career_pro' } = req.body as {
-    coachOrg?: string;
-    planTier?: 'relocation' | 'career_pro';
-  };
-  const cleanOrg = (coachOrg ?? '').trim().slice(0, 80);
-  if (cleanOrg.length < 2) {
-    res.status(400).json({ error: 'Bitte Namen der Agentur oder Sprachschule angeben.' });
-    return;
+app.get(
+  '/api/coach/overview',
+  requireAuthAllowZeroQuota,
+  (req: AuthenticatedRequest, res: Response) => {
+    const isCoachAuthorized = isAuthorizedCoachAdmin(req);
+    const promos = isCoachAuthorized
+      ? Array.from(coachPromoStore.values())
+          .sort((a, b) => b.createdAt - a.createdAt)
+          .slice(0, 20)
+      : [];
+    const assignments = [...coachAssignmentStore].reverse().slice(0, 30);
+    res.json({ promos, assignments, isCoachAuthorized });
   }
-  const resolvedTier: Exclude<PlanTier, 'free'> =
-    planTier === 'relocation' ? 'relocation' : 'career_pro';
-  const suffix = crypto.randomBytes(3).toString('hex').toUpperCase();
-  const code = `DACH-${suffix}-10`;
-  const record: CoachPromoCodeRecord = {
-    code,
-    coachOrg: cleanOrg,
-    planTier: resolvedTier,
-    seatsTotal: 10,
-    seatsRemaining: 10,
-    createdAt: Date.now(),
-  };
-  coachPromoStore.set(code, record);
-  if (coachPromoStore.size > 200) {
-    const oldestKey = coachPromoStore.keys().next().value;
-    if (oldestKey) coachPromoStore.delete(oldestKey);
+);
+
+app.post(
+  '/api/coach/codes',
+  requireAuthAllowZeroQuota,
+  (req: AuthenticatedRequest, res: Response) => {
+    if (!isAuthorizedCoachAdmin(req)) {
+      res.status(403).json({
+        error:
+          'Nur mit aktivem Career-Pro-Tarif oder gültigem COACH_ADMIN_KEY können 10er-Teamcodes erstellt werden.',
+      });
+      return;
+    }
+    const { coachOrg, planTier = 'career_pro' } = req.body as {
+      coachOrg?: string;
+      planTier?: 'relocation' | 'career_pro';
+    };
+    const cleanOrg = (coachOrg ?? '').trim().slice(0, 80);
+    if (cleanOrg.length < 2) {
+      res.status(400).json({ error: 'Bitte Namen der Agentur oder Sprachschule angeben.' });
+      return;
+    }
+    const resolvedTier: Exclude<PlanTier, 'free'> =
+      planTier === 'relocation' ? 'relocation' : 'career_pro';
+    const suffix = crypto.randomBytes(3).toString('hex').toUpperCase();
+    const code = `DACH-${suffix}-10`;
+    const record: CoachPromoCodeRecord = {
+      code,
+      coachOrg: cleanOrg,
+      planTier: resolvedTier,
+      seatsTotal: 10,
+      seatsRemaining: 10,
+      createdAt: Date.now(),
+    };
+    coachPromoStore.set(code, record);
+    if (coachPromoStore.size > 200) {
+      const oldestKey = coachPromoStore.keys().next().value;
+      if (oldestKey) coachPromoStore.delete(oldestKey);
+    }
+    savePersistedQuotaStore();
+    res.status(201).json({ promo: record });
   }
-  savePersistedQuotaStore();
-  res.status(201).json({ promo: record });
-});
+);
 
 app.post(
   '/api/coach/redeem',
   requireAuthAllowZeroQuota,
+  heavyAiLimiter,
   async (req: AuthenticatedRequest, res: Response) => {
     const authSession = req.authSession!;
     const rawCode = String((req.body as { code?: string })?.code ?? '')
@@ -1793,30 +1829,47 @@ app.post(
   }
 );
 
-app.post('/api/coach/assignments', requireAuthAllowZeroQuota, (req: Request, res: Response) => {
-  const { clientName, scenarioTitle, companyName, level = 'B1', register = 'Sie-Form', customContext } =
-    req.body as Partial<CoachAssignmentRecord>;
-  if (!clientName?.trim() || !scenarioTitle?.trim()) {
-    res.status(400).json({ error: 'Klientenname und Szenario-Titel sind erforderlich.' });
-    return;
+app.post(
+  '/api/coach/assignments',
+  requireAuthAllowZeroQuota,
+  (req: AuthenticatedRequest, res: Response) => {
+    if (!isAuthorizedCoachAdmin(req)) {
+      res.status(403).json({
+        error:
+          'Nur mit aktivem Career-Pro-Tarif oder gültigem COACH_ADMIN_KEY können Klienten-Aufgaben zugewiesen werden.',
+      });
+      return;
+    }
+    const {
+      clientName,
+      scenarioTitle,
+      companyName,
+      level = 'B1',
+      register = 'Sie-Form',
+      customContext,
+    } = req.body as Partial<CoachAssignmentRecord>;
+    if (!clientName?.trim() || !scenarioTitle?.trim()) {
+      res.status(400).json({ error: 'Klientenname und Szenario-Titel sind erforderlich.' });
+      return;
+    }
+    const assignment: CoachAssignmentRecord = {
+      id: `assign_${crypto.randomBytes(6).toString('hex')}`,
+      clientName: clientName.trim().slice(0, 80),
+      scenarioTitle: scenarioTitle.trim().slice(0, 120),
+      companyName: companyName?.trim().slice(0, 80) || undefined,
+      level: ['A2', 'B1', 'B2', 'C1'].includes(String(level)) ? String(level) : 'B1',
+      register: register === 'Du-Form' ? 'Du-Form' : 'Sie-Form',
+      customContext: customContext?.trim().slice(0, 1200) || undefined,
+      createdAt: Date.now(),
+    };
+    coachAssignmentStore.push(assignment);
+    if (coachAssignmentStore.length > 100) {
+      coachAssignmentStore.shift();
+    }
+    savePersistedQuotaStore();
+    res.status(201).json({ assignment });
   }
-  const assignment: CoachAssignmentRecord = {
-    id: `assign_${crypto.randomBytes(6).toString('hex')}`,
-    clientName: clientName.trim().slice(0, 80),
-    scenarioTitle: scenarioTitle.trim().slice(0, 120),
-    companyName: companyName?.trim().slice(0, 80) || undefined,
-    level: ['A2', 'B1', 'B2', 'C1'].includes(String(level)) ? String(level) : 'B1',
-    register: register === 'Du-Form' ? 'Du-Form' : 'Sie-Form',
-    customContext: customContext?.trim().slice(0, 1200) || undefined,
-    createdAt: Date.now(),
-  };
-  coachAssignmentStore.push(assignment);
-  if (coachAssignmentStore.length > 100) {
-    coachAssignmentStore.shift();
-  }
-  savePersistedQuotaStore();
-  res.status(201).json({ assignment });
-});
+);
 
 interface LiveDealInit {
   salaryEuro: number;
@@ -1963,7 +2016,7 @@ function setupLiveWebSocket(server: http.Server) {
   const wss = new WebSocketServer({
     noServer: true,
     handleProtocols: (protocols) =>
-      protocols.has('berufpilot-auth') ? 'berufpilot-auth' : false,
+      protocols.has('berufbuddy-auth') ? 'berufbuddy-auth' : false,
   });
 
   server.on('upgrade', async (request: AuthenticatedSocketRequest, socket, head) => {
@@ -2514,6 +2567,36 @@ ${specialModeGuidance}`;
   });
 }
 
+app.get('/.well-known/assetlinks.json', (_req: Request, res: Response) => {
+  const packageName = process.env.ANDROID_PACKAGE_NAME?.trim() || 'com.berufbuddy.app';
+  const fingerprintsRaw =
+    process.env.ANDROID_SHA256_FINGERPRINTS?.trim() ||
+    process.env.ANDROID_SHA256_CERT_FINGERPRINTS?.trim() ||
+    '';
+  const sha256CertFingerprints = fingerprintsRaw
+    .split(',')
+    .map((fp) => fp.trim())
+    .filter(Boolean);
+
+  res.setHeader('Cache-Control', 'public, max-age=3600');
+  res.type('application/json').send(
+    JSON.stringify(
+      [
+        {
+          relation: ['delegate_permission/common.handle_all_urls'],
+          target: {
+            namespace: 'android_app',
+            package_name: packageName,
+            sha256_cert_fingerprints: sha256CertFingerprints,
+          },
+        },
+      ],
+      null,
+      2
+    )
+  );
+});
+
 async function startServer() {
   const server = http.createServer(app);
   setupLiveWebSocket(server);
@@ -2536,7 +2619,7 @@ async function startServer() {
 
   const port = Number(process.env.PORT) || 3000;
   server.listen(port, '0.0.0.0', () => {
-    console.log(`BrufBuddy server running on http://0.0.0.0:${port}`);
+    console.log(`BerufBuddy server running on http://0.0.0.0:${port}`);
   });
 }
 

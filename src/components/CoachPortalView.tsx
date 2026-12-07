@@ -7,6 +7,7 @@ import {
   Copy,
   KeyRound,
   Loader2,
+  Lock,
   Plus,
   Send,
   Users,
@@ -23,15 +24,19 @@ interface CoachPortalViewProps {
   savedSessions: SavedSession[];
   onLaunchAssignedScenario: (assignment: CoachAssignment) => void;
   onQuotaSynced: () => void;
+  onOpenPaywall: () => void;
 }
 
 export function CoachPortalView({
   savedSessions,
   onLaunchAssignedScenario,
   onQuotaSynced,
+  onOpenPaywall,
 }: CoachPortalViewProps) {
   const [promos, setPromos] = useState<CoachPromoCode[]>([]);
   const [assignments, setAssignments] = useState<CoachAssignment[]>([]);
+  const [isCoachAuthorized, setIsCoachAuthorized] = useState(false);
+  const [coachAdminKey, setCoachAdminKey] = useState('');
   const [loadingOverview, setLoadingOverview] = useState(true);
   const [overviewError, setOverviewError] = useState<string | null>(null);
 
@@ -60,14 +65,31 @@ export function CoachPortalView({
   const [creatingAssignment, setCreatingAssignment] = useState(false);
   const [assignmentError, setAssignmentError] = useState<string | null>(null);
 
+  const buildCoachHeaders = useCallback(
+    (withJson = false): Record<string, string> => {
+      const headers: Record<string, string> = {};
+      if (withJson) {
+        headers['Content-Type'] = 'application/json';
+      }
+      if (coachAdminKey.trim()) {
+        headers['x-coach-admin-key'] = coachAdminKey.trim();
+      }
+      return headers;
+    },
+    [coachAdminKey]
+  );
+
   const loadOverview = useCallback(async () => {
     setLoadingOverview(true);
     setOverviewError(null);
     try {
-      const res = await authFetch('/api/coach/overview');
+      const res = await authFetch('/api/coach/overview', {
+        headers: buildCoachHeaders(false),
+      });
       const data = (await res.json()) as {
         promos?: CoachPromoCode[];
         assignments?: CoachAssignment[];
+        isCoachAuthorized?: boolean;
         error?: string;
       };
       if (!res.ok) {
@@ -75,6 +97,7 @@ export function CoachPortalView({
       }
       setPromos(Array.isArray(data.promos) ? data.promos : []);
       setAssignments(Array.isArray(data.assignments) ? data.assignments : []);
+      setIsCoachAuthorized(Boolean(data.isCoachAuthorized));
     } catch (err) {
       setOverviewError(
         err instanceof Error ? err.message : 'Verbindung zum Coach-Portal fehlgeschlagen.'
@@ -82,7 +105,7 @@ export function CoachPortalView({
     } finally {
       setLoadingOverview(false);
     }
-  }, []);
+  }, [buildCoachHeaders]);
 
   useEffect(() => {
     void loadOverview();
@@ -99,7 +122,7 @@ export function CoachPortalView({
     try {
       const res = await authFetch('/api/coach/codes', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: buildCoachHeaders(true),
         body: JSON.stringify({ coachOrg: coachOrg.trim(), planTier: promoTier }),
       });
       const data = (await res.json()) as { promo?: CoachPromoCode; error?: string };
@@ -186,7 +209,7 @@ export function CoachPortalView({
     try {
       const res = await authFetch('/api/coach/assignments', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: buildCoachHeaders(true),
         body: JSON.stringify({
           clientName: clientName.trim(),
           scenarioTitle: scenarioTitle.trim(),
@@ -229,6 +252,26 @@ export function CoachPortalView({
               Erstellen Sie 10-Platz-Teamcodes für Expats, weisen Sie passgenaue Interview-Übungen zu und prüfen Sie die internen HR-Komitee-Urteile Ihrer Klienten.
             </p>
           </div>
+
+          {!isCoachAuthorized && (
+            <div className="flex flex-wrap items-center gap-2 rounded-xl border border-slate-200 bg-white px-3.5 py-2.5">
+              <input
+                type="password"
+                value={coachAdminKey}
+                onChange={(e) => setCoachAdminKey(e.target.value)}
+                placeholder="Coach-Admin-Schlüssel (optional)"
+                aria-label="Coach-Admin-Schlüssel"
+                className="w-52 rounded-lg border border-slate-300 px-3 py-1.5 text-xs text-slate-900 placeholder:text-slate-400 focus:border-sky-700 focus:outline-none"
+              />
+              <button
+                type="button"
+                onClick={() => void loadOverview()}
+                className="rounded-lg border border-slate-300 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-100 cursor-pointer"
+              >
+                Prüfen
+              </button>
+            </div>
+          )}
         </div>
       </section>
 
@@ -241,15 +284,38 @@ export function CoachPortalView({
       {/* Row 1: Team Promo Codes (Mint 10-seat batch) & Redeem Code */}
       <section className="grid grid-cols-1 gap-6 lg:grid-cols-12">
         <div className="lg:col-span-7 rounded-xl border border-slate-200 bg-white p-6">
-          <div className="flex items-center gap-2">
-            <Building2 className="h-4 w-4 text-sky-700" />
-            <h2 className="font-display text-lg font-semibold text-slate-950">
-              10-Platz-Teamcode generieren
-            </h2>
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Building2 className="h-4 w-4 text-sky-700" />
+              <h2 className="font-display text-lg font-semibold text-slate-950">
+                10-Platz-Teamcode generieren
+              </h2>
+            </div>
+            {!isCoachAuthorized && (
+              <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-800">
+                <Lock className="h-3 w-3" />
+                <span>Career Pro / Admin</span>
+              </span>
+            )}
           </div>
           <p className="mt-1 text-xs text-slate-500">
             Für Sprachkurse, Karriere-Coaches und Onboarding-Teams im DACH-Raum.
           </p>
+
+          {!isCoachAuthorized && (
+            <div className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-200 bg-amber-50/80 px-3.5 py-2.5 text-xs text-amber-950">
+              <span>
+                Das Erstellen von 10er-Kontingenten erfordert Career Pro oder einen Coach-Admin-Schlüssel.
+              </span>
+              <button
+                type="button"
+                onClick={onOpenPaywall}
+                className="font-semibold text-sky-800 underline cursor-pointer whitespace-nowrap shrink-0"
+              >
+                Career Pro freischalten
+              </button>
+            </div>
+          )}
 
           <form onSubmit={handleMintCode} className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-12">
             <input
@@ -294,7 +360,9 @@ export function CoachPortalView({
 
             {promos.length === 0 ? (
               <p className="mt-3 text-xs text-slate-500">
-                Noch kein Teamcode erstellt. Generieren Sie oben ein 10er-Kontingent für Ihre Organisation.
+                {isCoachAuthorized
+                  ? 'Noch kein Teamcode erstellt. Generieren Sie oben ein 10er-Kontingent für Ihre Organisation.'
+                  : 'Aktive Teamcodes sind nur für autorisierte Coaches oder Career-Pro-Konten sichtbar.'}
               </p>
             ) : (
               <div className="mt-3 space-y-2.5 max-h-60 overflow-y-auto">

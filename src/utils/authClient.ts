@@ -159,5 +159,5 @@ export async function authFetch(
 }
 
 export function getWsAuthProtocols(token: string): string[] {
-  return ['berufpilot-auth', token];
+  return ['berufbuddy-auth', token];
 }
